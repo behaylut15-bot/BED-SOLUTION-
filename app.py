@@ -298,6 +298,12 @@ def format_employee_name(val):
         s = s.split("(")[0].strip()
     return s.title() if s else "Unassigned"
 
+SISTER_COMPANIES = {"liq", "sofabet"}
+
+def is_sister_company_borrow(emp_name):
+    cleaned = format_employee_name(emp_name).strip().lower()
+    return cleaned in SISTER_COMPANIES
+
 def clean_numeric_col(series, default=0.0):
     if series is None:
         return pd.Series(dtype=float)
@@ -1378,6 +1384,7 @@ if authenticate():
 
     batch_costs, current_stock, batch_issue_details = {}, {}, []
     workshop_issues = []
+    sister_borrows = []
 
     if not df_layers.empty:
         for _, layer in df_layers.iterrows():
@@ -1408,7 +1415,18 @@ if authenticate():
                 current_stock[m_id] -= qty_needed
 
             m_cat = mat_cat_map.get(m_id, "Uncategorized")
-            if pd.notna(batch_id) and str(batch_id).strip() != "" and str(batch_id).strip().lower() != "workshop":
+            if is_sister_company_borrow(emp_val):
+                sister_borrows.append({
+                    "Date": issue["Date"],
+                    "Batch_ID": str(batch_id).strip().upper() if pd.notna(batch_id) else "",
+                    "Material_ID": m_id,
+                    "Category": m_cat,
+                    "Employee": emp_val,
+                    "Sister_Company": emp_val.upper(),
+                    "Qty": float(issue["Qty"]),
+                    "Cost": cost
+                })
+            elif pd.notna(batch_id) and str(batch_id).strip() != "" and str(batch_id).strip().lower() != "workshop":
                 b_key = str(batch_id).strip().upper()
                 batch_costs[b_key] = batch_costs.get(b_key, 0.0) + cost
                 batch_issue_details.append({
@@ -1550,7 +1568,7 @@ if authenticate():
     else:
         df_pay = pd.DataFrame(columns=["Date", "Supplier_ID", "Amount", "Eth_Year", "Eth_Month"])
 
-    all_issues = batch_issue_details + workshop_issues
+    all_issues = batch_issue_details + workshop_issues + sister_borrows
     if all_issues:
         df_issues_all = pd.DataFrame(all_issues)
         df_issues_all["Eth_Year"] = df_issues_all["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
@@ -1808,15 +1826,26 @@ if authenticate():
                     df_iss_work["Employee"] = "Unassigned"
                 df_iss_work["Employee_Display"] = df_iss_work["Employee"].apply(format_employee_name)
 
-                df_iss_work["Destination"] = df_iss_work.apply(
-                    lambda r: f"Batch {str(r.get('Batch_ID', '')).strip().upper()}"
-                    if pd.notna(r.get("Batch_ID")) and str(r.get("Batch_ID", "")).strip() != ""
-                    else "Workshop Overhead",
-                    axis=1
-                )
-                df_iss_work["Issue_Type"] = df_iss_work["Destination"].apply(
-                    lambda d: "Batch Production" if d.startswith("Batch ") else "Workshop Overhead"
-                )
+                def _classify_destination(r):
+                    emp_clean = format_employee_name(r.get("Employee", "Unassigned"))
+                    if is_sister_company_borrow(emp_clean):
+                        return f"Sister Borrow ({emp_clean.upper()})"
+                    b_raw = str(r.get("Batch_ID", "")).strip()
+                    if pd.notna(r.get("Batch_ID")) and b_raw != "" and b_raw.lower() != "workshop":
+                        return f"Batch {b_raw.upper()}"
+                    return "Workshop Overhead"
+
+                def _classify_issue_type(r):
+                    emp_clean = format_employee_name(r.get("Employee", "Unassigned"))
+                    if is_sister_company_borrow(emp_clean):
+                        return "Sister Company Borrow (LIQ / SOFABET)"
+                    b_raw = str(r.get("Batch_ID", "")).strip()
+                    if pd.notna(r.get("Batch_ID")) and b_raw != "" and b_raw.lower() != "workshop":
+                        return "Batch Production"
+                    return "Workshop Overhead"
+
+                df_iss_work["Destination"] = df_iss_work.apply(_classify_destination, axis=1)
+                df_iss_work["Issue_Type"] = df_iss_work.apply(_classify_issue_type, axis=1)
                 df_iss_work["Date"] = pd.to_datetime(df_iss_work["Date"], errors="coerce")
                 df_iss_work = df_iss_work.sort_values(by="Date", ascending=True).reset_index(drop=True)
                 df_iss_work["Issue_Seq"] = df_iss_work.index + 1
@@ -1825,11 +1854,24 @@ if authenticate():
                 if use_date_win:
                     df_iss_work = df_iss_work[(df_iss_work["Date"] >= start_date) & (df_iss_work["Date"] <= end_date)].copy()
 
+                excl_sister_ops = st.checkbox(
+                    "Exclude Sister-Company Borrows (LIQ / SOFABET) from Operational View",
+                    value=False,
+                    key="iss_excl_sister_ops"
+                )
+                if excl_sister_ops:
+                    df_iss_work = df_iss_work[df_iss_work["Issue_Type"] != "Sister Company Borrow (LIQ / SOFABET)"].copy()
+
                 f1, f2, f3, f4 = st.columns(4)
                 mat_filter_opts = ["All Materials"] + sorted(df_iss_work["Material_Name"].dropna().unique().tolist())
                 emp_filter_opts = ["All Employees"] + sorted(df_iss_work["Employee_Display"].dropna().unique().tolist())
                 cat_filter_opts = ["All Categories"] + sorted(df_iss_work["Category"].dropna().unique().tolist())
-                dest_filter_opts = ["All Destinations", "Batch Production", "Workshop Overhead"]
+                dest_filter_opts = [
+                    "All Destinations",
+                    "Batch Production",
+                    "Workshop Overhead",
+                    "Sister Company Borrow (LIQ / SOFABET)"
+                ]
 
                 sel_mat_f = f1.selectbox("Filter by Material:", mat_filter_opts, key="iss_f_mat")
                 sel_emp_f = f2.selectbox("Filter by Employee:", emp_filter_opts, key="iss_f_emp")
@@ -1854,6 +1896,8 @@ if authenticate():
                     tot_iss_cost = float(df_iss_view["Cost"].sum())
                     batch_iss_cost = float(df_iss_view[df_iss_view["Issue_Type"] == "Batch Production"]["Cost"].sum())
                     ws_iss_cost = float(df_iss_view[df_iss_view["Issue_Type"] == "Workshop Overhead"]["Cost"].sum())
+                    sister_iss_cost = float(df_iss_view[df_iss_view["Issue_Type"] == "Sister Company Borrow (LIQ / SOFABET)"]["Cost"].sum())
+                    ops_iss_cost = batch_iss_cost + ws_iss_cost
 
                     df_iss_view = df_iss_view.copy()
                     df_iss_view["Date (EC)"] = df_iss_view["Date"].apply(to_ethiopian)
@@ -1864,11 +1908,12 @@ if authenticate():
                         lambda c: safe_div(float(c) * 100.0, tot_iss_cost, 0.0)
                     )
 
-                    m1, m2, m3, m4 = st.columns(4)
+                    m1, m2, m3, m4, m5 = st.columns(5)
                     m1.metric("Individual Issues", f"{tot_iss_events:,}")
                     m2.metric("Total Qty Issued", f"{tot_iss_qty:,.0f}")
-                    m3.metric("Total FIFO Cost", f"ETB {tot_iss_cost:,.2f}")
-                    m4.metric("Batch vs. Workshop", f"{safe_div(batch_iss_cost*100, tot_iss_cost, 0):.0f}% / {safe_div(ws_iss_cost*100, tot_iss_cost, 0):.0f}%")
+                    m3.metric("Own Ops FIFO Cost", f"ETB {ops_iss_cost:,.2f}")
+                    m4.metric("Sister Borrow (LIQ/SOFABET)", f"ETB {sister_iss_cost:,.2f}")
+                    m5.metric("Batch vs. Workshop", f"{safe_div(batch_iss_cost*100, ops_iss_cost, 0):.0f}% / {safe_div(ws_iss_cost*100, ops_iss_cost, 0):.0f}%")
 
                     # --- 1. ONE-BY-ONE ISSUE INSPECTOR ---
                     st.markdown("#### 🔎 One-by-One Issue Inspector")
@@ -1943,7 +1988,7 @@ if authenticate():
                         <b>Key Analytical Takeaways:</b><br>
                         • <b>Highest Cost Driver:</b> <b>{top_cost_mat['Material_Name']}</b> accounts for <b>ETB {float(top_cost_mat['Total_FIFO_Cost']):,.2f}</b> (<b>{float(top_cost_mat['Cost_Share_%']):.1f}%</b>) across <b>{int(top_cost_mat['Issue_Count'])}</b> issue(s).<br>
                         • <b>Most Frequently Issued:</b> <b>{most_freq_mat['Material_Name']}</b> was issued <b>{int(most_freq_mat['Issue_Count'])}</b> time(s) (avg <b>{float(most_freq_mat['Avg_Qty_Per_Issue']):,.1f}</b> units/issue).<br>
-                        • <b>Allocation Split:</b> Direct Batch Production accounts for <b>ETB {batch_iss_cost:,.2f}</b> while Workshop Overhead accounts for <b>ETB {ws_iss_cost:,.2f}</b>.
+                        • <b>Allocation Split:</b> Direct Batch Production accounts for <b>ETB {batch_iss_cost:,.2f}</b>, Workshop Overhead accounts for <b>ETB {ws_iss_cost:,.2f}</b>, and Intercompany Borrows (LIQ / SOFABET — excluded from own COGS/Overhead) account for <b>ETB {sister_iss_cost:,.2f}</b>.
                     </div>
                     """, unsafe_allow_html=True)
 
@@ -1970,10 +2015,48 @@ if authenticate():
                             df_by_dest,
                             values="Cost",
                             names="Issue_Type",
-                            title="Issue Cost Share: Batch vs. Workshop",
-                            color_discrete_sequence=["#D4AF37", "#4A89DC"]
+                            title="Issue Cost Share: Batch vs. Workshop vs. Sister Borrow",
+                            color_discrete_sequence=["#D4AF37", "#4A89DC", "#22C55E"]
                         )
                         st.plotly_chart(style_plotly_chart(fig_dest), use_container_width=True)
+
+                    # --- SISTER-COMPANY BORROW INTERCOMPANY LEDGER ---
+                    if sister_borrows:
+                        with st.expander("🤝 Intercompany Borrowed Stock Ledger (LIQ & SOFABET — Excluded from Own COGS & Overhead)", expanded=True):
+                            df_sb = pd.DataFrame(sister_borrows).copy()
+                            df_sb["Material_Name"] = df_sb["Material_ID"].map(lambda x: mat_name_map.get(x, x))
+                            df_sb["Date (EC)"] = df_sb["Date"].apply(to_ethiopian)
+                            df_sb = df_sb.sort_values(by="Date", ascending=False)
+
+                            sb_sum = (
+                                df_sb.groupby("Sister_Company", as_index=False)
+                                .agg(
+                                    Borrow_Count=("Qty", "count"),
+                                    Total_Qty_Borrowed=("Qty", "sum"),
+                                    Receivable_Value_ETB=("Cost", "sum")
+                                )
+                                .sort_values(by="Receivable_Value_ETB", ascending=False)
+                            )
+                            st.markdown("**Summary Receivable by Sister Company (To Be Settled in Cash or Returned in Material):**")
+                            st.dataframe(
+                                sb_sum.style.format({
+                                    "Borrow_Count": "{:,.0f}",
+                                    "Total_Qty_Borrowed": "{:,.0f}",
+                                    "Receivable_Value_ETB": "ETB {:,.2f}"
+                                }),
+                                use_container_width=True,
+                                hide_index=True
+                            )
+
+                            st.markdown("**Itemized Intercompany Borrow Log:**")
+                            st.dataframe(
+                                df_sb[["Date (EC)", "Sister_Company", "Material_ID", "Material_Name", "Category", "Qty", "Cost"]].style.format({
+                                    "Qty": "{:,.0f}",
+                                    "Cost": "ETB {:,.2f}"
+                                }),
+                                use_container_width=True,
+                                hide_index=True
+                            )
 
                     st.markdown("**Per-Material Analytical Summary:**")
                     st.dataframe(
