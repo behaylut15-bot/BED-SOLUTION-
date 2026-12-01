@@ -1310,6 +1310,12 @@ if authenticate():
                 current_stock[m_key] = current_stock.get(m_key, 0.0) + float(layer["Qty"])
 
     if not df_issues.empty:
+    raw_emp = df_issues["Employee ID"] if "Employee ID" in df_issues.columns else df_issues.get("Employee", pd.Series([""] * len(df_issues)))
+    df_issues["Employee"] = (
+        raw_emp.fillna("")
+        .astype(str)
+        .apply(lambda v: v.split("(")[0].strip().title() if v.strip() and v.strip().lower() not in ("nan", "none") else "Unassigned")
+    )
         df_issues = df_issues.sort_values(by="Date")
         for _, issue in df_issues.iterrows():
             m_id = issue["Material_ID"]
