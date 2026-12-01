@@ -1,216 +1,139 @@
-import streamlit as st
+import base64
+import datetime
+import json
+import os
+from collections import defaultdict
+
+import gspread
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-import datetime
-import gspread
-import json
-import base64
-from google.oauth2 import service_account
+import streamlit as st
 from fpdf import FPDF
+from google.oauth2 import service_account
 from kenat import Kenat
-import os
-import urllib.request
-from collections import defaultdict
 
-st.set_page_config(
-    page_title="bed solution | Executive Command",
-    page_icon="🛋️",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
-
-# --- CONSTANTS & HEADERS ---
+# =====================================================================
+# CONSTANTS & HEADERS
+# =====================================================================
 _REQ_HDRS = [
     "Request_ID", "Submitted_Date", "Submitted_By", "Supplier_Preference",
-    "Material_ID", "Material_Name", "Requested_Qty", "Est_Unit_Cost", "Status", "Notes"
+    "Material_ID", "Material_Name", "Requested_Qty", "Est_Unit_Cost",
+    "Status", "Notes"
 ]
 
 _ASSET_HEADERS = [
-    "Date", "Asset_Type", "Asset_Name", "Movement",
+    "Timestamp", "Category", "Asset_Name", "Movement",
     "Qty", "Value_ETB", "Employee", "Condition", "Notes"
 ]
 
 _DMG_EXP_HEADERS = [
-    "Date", "Asset_Type", "Asset_Name",
+    "Timestamp", "Category", "Asset_Name",
     "Qty", "Damage_Expense_ETB", "Employee", "Notes"
 ]
 
-# --- AUTO-DOWNLOAD FONTS ---
-font_ready = False
-try:
-    if not os.path.exists("DejaVuSans.ttf"):
-        urllib.request.urlretrieve("https://unpkg.com/dejavu-fonts-ttf@2.37/ttf/DejaVuSans.ttf", "DejaVuSans.ttf")
-    if not os.path.exists("DejaVuSans-Bold.ttf"):
-        urllib.request.urlretrieve("https://unpkg.com/dejavu-fonts-ttf@2.37/ttf/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf")
-    font_ready = os.path.exists("DejaVuSans.ttf") and os.path.exists("DejaVuSans-Bold.ttf")
-except Exception:
-    font_ready = False
+font_ready = os.path.exists("DejaVuSans.ttf") and os.path.exists("DejaVuSans-Bold.ttf")
 
-# --- REFINED EDITORIAL & EXECUTIVE INTERFACE CSS ---
+# =====================================================================
+# PAGE CONFIG & CUSTOM CSS
+# =====================================================================
+st.set_page_config(
+    page_title="bed solution — Operations & Financial Command",
+    page_icon="🛏️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
 st.markdown("""
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap');
-
-    html, body, [class*="css"] {
+    .stApp {
+        background: radial-gradient(circle at top left, #152238 0%, #0B0F19 48%, #070A11 100%);
+        color: #F1F5F9;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
-
-    .stApp {
-        background: radial-gradient(circle at 15% 10%, rgba(31, 56, 100, 0.22) 0%, rgba(11, 13, 18, 1) 52%);
+    section[data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #0E1525 0%, #090D16 100%);
+        border-right: 1px solid rgba(212, 175, 55, 0.22);
     }
-
-    /* Executive Top Banner */
     .exec-banner {
-        background: linear-gradient(125deg, #121826 0%, #192844 55%, #11151f 100%);
-        border: 1px solid rgba(212, 175, 55, 0.28);
+        background: linear-gradient(135deg, rgba(26, 46, 82, 0.92) 0%, rgba(15, 23, 42, 0.95) 65%, rgba(30, 41, 59, 0.92) 100%);
+        border: 1px solid rgba(212, 175, 55, 0.35);
+        border-left: 5px solid #D4AF37;
         border-radius: 16px;
-        padding: 26px 32px;
-        margin-bottom: 22px;
-        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
-        position: relative;
-        overflow: hidden;
-    }
-    .exec-banner::before {
-        content: "";
-        position: absolute;
-        top: 0; left: 0; right: 0;
-        height: 3px;
-        background: linear-gradient(90deg, #D4AF37, #F3D26A, #1f3864);
+        padding: 22px 26px;
+        margin-bottom: 20px;
+        box-shadow: 0 14px 35px rgba(0, 0, 0, 0.45);
     }
     .exec-kicker {
         font-size: 11px;
         font-weight: 700;
-        letter-spacing: 2.4px;
+        letter-spacing: 2.2px;
         text-transform: uppercase;
         color: #E5C158;
         margin-bottom: 6px;
     }
     .golden-title {
-        font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
-        font-size: clamp(32px, 5vw, 56px) !important;
-        font-weight: 800 !important;
-        background: linear-gradient(135deg, #F7E199 0%, #D4AF37 55%, #B08A1E 100%);
+        font-size: 30px;
+        font-weight: 800;
+        letter-spacing: 0.4px;
+        background: linear-gradient(90deg, #FFF3C4 0%, #D4AF37 55%, #F3D26A 100%);
         -webkit-background-clip: text;
         -webkit-text-fill-color: transparent;
-        margin: 0 !important;
-        padding: 0 !important;
-        line-height: 1.08 !important;
-        letter-spacing: -0.02em;
+        margin: 0;
+        line-height: 1.15;
     }
     .sub-title {
-        color: #9AA6BC;
-        font-size: clamp(12px, 1.4vw, 15px);
-        letter-spacing: 2.2px;
-        text-transform: uppercase;
-        margin-top: 6px;
-        margin-bottom: 0;
-        font-weight: 600;
+        color: #94A3B8;
+        font-size: 13.5px;
+        margin: 6px 0 0 0;
     }
-
-    /* Metric Cards */
-    .stMetric {
-        background: linear-gradient(145deg, rgba(24, 34, 54, 0.92) 0%, rgba(15, 19, 29, 0.96) 100%);
-        padding: 18px 20px;
+    div[data-testid="metric-container"] {
+        background: linear-gradient(160deg, rgba(22, 31, 48, 0.88) 0%, rgba(13, 19, 31, 0.92) 100%);
+        border: 1px solid rgba(212, 175, 55, 0.22);
         border-radius: 14px;
-        border: 1px solid rgba(255, 255, 255, 0.07);
-        border-top: 3px solid #D4AF37;
-        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
-        transition: transform 0.16s ease, border-color 0.16s ease;
+        padding: 16px 18px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
     }
-    .stMetric:hover {
-        transform: translateY(-2px);
-        border-color: rgba(212, 175, 55, 0.45);
-    }
-    .stMetric label {
-        color: #9AA6BC !important;
+    div[data-testid="metric-container"] label {
+        color: #94A3B8 !important;
         font-size: 12px !important;
         font-weight: 600 !important;
         letter-spacing: 0.4px;
-        text-transform: uppercase;
     }
-    .stMetric [data-testid="stMetricValue"] {
+    div[data-testid="metric-container"] div[data-testid="stMetricValue"] {
         color: #F8FAFC !important;
-        font-size: 24px !important;
+        font-size: 22px !important;
         font-weight: 700 !important;
-        letter-spacing: -0.01em;
     }
-
-    /* Section Headers */
     .section-card {
-        background: rgba(18, 23, 35, 0.78);
-        border: 1px solid rgba(255, 255, 255, 0.06);
+        background: rgba(17, 24, 39, 0.78);
+        border: 1px solid rgba(148, 163, 184, 0.16);
         border-radius: 12px;
-        padding: 16px 20px;
-        margin-bottom: 16px;
+        padding: 16px 18px;
+        margin-bottom: 14px;
     }
-
-    /* Expanders & Dataframes */
-    div[data-testid="stExpander"] {
-        background: rgba(17, 22, 33, 0.85);
-        border: 1px solid rgba(212, 175, 55, 0.2);
-        border-radius: 12px;
-        margin-bottom: 12px;
-    }
-    div[data-testid="stDataFrame"] {
-        border-radius: 10px;
-        overflow: hidden;
-        border: 1px solid rgba(255, 255, 255, 0.07);
-    }
-
-    /* Wrapping Tabs */
-    div[data-baseweb="tab-list"] {
-        display: flex !important;
-        flex-wrap: wrap !important;
-        gap: 8px !important;
-        background: rgba(15, 19, 29, 0.75);
-        padding: 8px;
-        border-radius: 12px;
-        border: 1px solid rgba(255, 255, 255, 0.06);
-        margin-bottom: 16px;
-    }
-    .stTabs [data-baseweb="tab"] {
-        height: auto !important;
-        white-space: nowrap !important;
-        background-color: transparent !important;
-        color: #A7B3C7 !important;
-        border-radius: 8px !important;
-        padding: 8px 14px !important;
-        font-size: 13px !important;
-        font-weight: 600 !important;
-    }
-    .stTabs [data-baseweb="tab"]:hover {
-        background-color: rgba(255, 255, 255, 0.05) !important;
-        color: #FFFFFF !important;
-    }
-    .stTabs [aria-selected="true"] {
-        background: linear-gradient(135deg, #1F3864 0%, #294982 100%) !important;
-        color: #F5D77F !important;
-        font-weight: 700 !important;
-        box-shadow: 0 4px 12px rgba(31, 56, 100, 0.45);
-    }
-
-    /* Status & Callout Boxes */
     .info-box {
-        background: rgba(31, 56, 100, 0.24);
-        color: #DCE8FF;
+        background: rgba(31, 56, 100, 0.35);
+        color: #E2E8F0;
         padding: 14px 16px;
         border-radius: 10px;
-        border-left: 4px solid #4F8BF9;
-        margin-bottom: 14px;
+        border-left: 4px solid #D4AF37;
+        margin-bottom: 16px;
         font-size: 13.5px;
+        line-height: 1.5;
     }
     .warn-box {
-        background: rgba(153, 27, 27, 0.22);
-        color: #FECACA;
+        background: rgba(120, 53, 15, 0.35);
+        color: #FDE68A;
         padding: 14px 16px;
         border-radius: 10px;
-        border-left: 4px solid #EF4444;
+        border-left: 4px solid #F59E0B;
         margin-bottom: 16px;
         font-size: 13.5px;
+        line-height: 1.5;
     }
     .health-ok {
-        background: rgba(20, 83, 45, 0.26);
+        background: rgba(20, 83, 45, 0.35);
         color: #BBF7D0;
         padding: 12px 16px;
         border-radius: 10px;
@@ -705,7 +628,6 @@ def generate_batch_pdf(batch_id, model_name, qty, total_cost, direct_cost, overh
     pdf.cell(0, 4, f"Direct Cost: ETB {direct_cost:,.2f}     |     Allocated Overhead: ETB {overhead:,.2f}", ln=True, align="C")
     pdf.ln(6)
 
-    # --- CATEGORIZED MATERIAL USAGE SUMMARY IN BATCH PDF ---
     pdf.set_font(f_name, "B", 11); pdf.set_text_color(*NAVY)
     pdf.cell(0, 8, f"Material Usage by Category (Batch {batch_id})", ln=True)
 
@@ -808,6 +730,74 @@ def generate_workshop_overhead_pdf(month_label, total_consumable, total_produced
                 f"{float(r['Cost']):,.2f}"
             ])
     _draw_table(pdf, f_name, det_headers, det_rows, font_size=7)
+
+    return bytes(pdf.output())
+
+def generate_material_issues_pdf(filter_summary, total_events, total_qty, total_cost, by_mat_df, issues_df):
+    pdf = _init_pdf(font_ready); f_name = pdf.font_name; pdf.add_page()
+    _draw_report_header(pdf, f_name, "Material Issues Breakdown & Analysis", f"Filter: {filter_summary}")
+
+    NAVY, GOLD = (31, 56, 100), (212, 175, 55)
+    LIGHT_GRAY, DARK = (245, 247, 250), (50, 50, 50)
+
+    info_y = pdf.get_y()
+    pdf.set_fill_color(*LIGHT_GRAY); pdf.set_draw_color(*GOLD); pdf.set_line_width(0.4)
+    pdf.rect(10, info_y, pdf.w - 20, 22, "DF")
+    pdf.set_fill_color(*GOLD); pdf.rect(10, info_y, 3, 22, "F")
+
+    pdf.set_xy(18, info_y + 3); pdf.set_font(f_name, "B", 9); pdf.set_text_color(*NAVY)
+    pdf.cell(0, 6, "MATERIAL ISSUES SUMMARY", align="L")
+    pdf.set_draw_color(*GOLD); pdf.line(18, info_y + 10, pdf.w - 14, info_y + 10)
+
+    pdf.set_font(f_name, "", 8.5); pdf.set_text_color(*DARK)
+    pdf.set_xy(20, info_y + 13)
+    pdf.cell(0, 5, f"Individual Issues: {total_events:,}   |   Total Qty Issued: {total_qty:,.0f}   |   Total FIFO Cost: ETB {total_cost:,.2f}")
+
+    pdf.set_y(info_y + 25); _draw_total_box(pdf, f_name, "Total Issued Cost (FIFO)", total_cost); pdf.ln(6)
+
+    pdf.set_font(f_name, "B", 11); pdf.set_text_color(*NAVY)
+    pdf.cell(0, 8, "Per-Material Issues Analysis", ln=True)
+
+    mat_headers = ["Material Name", "Category", "Issues", "Total Qty", "Avg/Issue", "Total Cost (ETB)", "Share %"]
+    mat_rows = []
+    if not by_mat_df.empty:
+        for _, r in by_mat_df.iterrows():
+            mat_rows.append([
+                str(r["Material_Name"]),
+                str(r["Category"]),
+                f"{int(r['Issue_Count']):,}",
+                f"{float(r['Total_Qty_Issued']):,.0f}",
+                f"{float(r['Avg_Qty_Per_Issue']):,.1f}",
+                f"{float(r['Total_FIFO_Cost']):,.2f}",
+                f"{float(r['Cost_Share_%']):.1f}%"
+            ])
+    _draw_table(pdf, f_name, mat_headers, mat_rows, font_size=7.5)
+    pdf.ln(6)
+
+    pdf.set_font(f_name, "B", 11); pdf.set_text_color(*NAVY)
+    pdf.cell(0, 8, "One-by-One Material Issues Breakdown", ln=True)
+
+    has_emp = "Employee" in issues_df.columns and issues_df["Employee"].astype(str).str.strip().ne("").any()
+    if has_emp:
+        det_headers = ["#", "Date (EC)", "Material", "Employee", "Destination", "Qty", "Cost (ETB)", "Share %"]
+    else:
+        det_headers = ["#", "Date (EC)", "Material", "Category", "Destination", "Qty", "Cost (ETB)", "Share %"]
+
+    det_rows = []
+    if not issues_df.empty:
+        for _, r in issues_df.iterrows():
+            mid_col = str(r.get("Employee", "")) if has_emp else str(r.get("Category", ""))
+            det_rows.append([
+                f"#{int(r['Issue_Seq'])}",
+                str(r["Date (EC)"]),
+                str(r["Material_Name"]),
+                mid_col,
+                str(r["Destination"]),
+                f"{float(r['Qty']):,.0f}",
+                f"{float(r['Cost']):,.2f}",
+                f"{float(r['Cost_Share_%']):.1f}%"
+            ])
+    _draw_table(pdf, f_name, det_headers, det_rows, font_size=6.5)
 
     return bytes(pdf.output())
 
@@ -1280,6 +1270,12 @@ if authenticate():
 
     mat_cat_map = get_material_category_map(df_mat)
 
+    emp_col_issues = None
+    for candidate_emp in ["Employee", "Employee_Name", "Issued_To", "Maker", "Worker", "Staff", "Technician"]:
+        if candidate_emp in df_issues.columns:
+            emp_col_issues = candidate_emp
+            break
+
     # --- FIXED FIFO ENGINE ---
     layers = []
     if not df_op_stock.empty:
@@ -1315,6 +1311,11 @@ if authenticate():
             m_id = issue["Material_ID"]
             qty_needed = float(issue["Qty"])
             batch_id = issue["Batch_ID"]
+            emp_val = ""
+            if emp_col_issues:
+                raw_e = str(issue.get(emp_col_issues, "")).strip()
+                emp_val = "" if raw_e.lower() in ("nan", "none", "<na>") else raw_e
+
             cost = 0.0
             if m_id not in current_stock:
                 current_stock[m_id] = 0.0
@@ -1337,13 +1338,14 @@ if authenticate():
                 batch_issue_details.append({
                     "Date": issue["Date"], "Batch_ID": b_key,
                     "Material_ID": m_id, "Category": m_cat,
+                    "Employee": emp_val,
                     "Qty": float(issue["Qty"]), "Cost": cost
                 })
             else:
                 workshop_issues.append({
                     "Date": issue["Date"], "Cost": cost,
                     "Qty": float(issue["Qty"]), "Material_ID": m_id,
-                    "Category": m_cat
+                    "Category": m_cat, "Employee": emp_val
                 })
 
     # --- CALCULATE PRODUCTION ---
@@ -1366,7 +1368,7 @@ if authenticate():
             df_prod["Status"] = "In Progress"
 
     # --- MONTHLY OVERHEAD ABSORPTION ---
-    df_workshop = pd.DataFrame(workshop_issues) if workshop_issues else pd.DataFrame(columns=["Date", "Cost", "Qty", "Material_ID", "Category"])
+    df_workshop = pd.DataFrame(workshop_issues) if workshop_issues else pd.DataFrame(columns=["Date", "Cost", "Qty", "Material_ID", "Category", "Employee"])
     if not df_workshop.empty:
         df_workshop["Eth_Year"] = df_workshop["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
         df_workshop["Eth_Month"] = df_workshop["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
@@ -1478,7 +1480,7 @@ if authenticate():
         df_issues_all["Eth_Year"] = df_issues_all["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
         df_issues_all["Eth_Month"] = df_issues_all["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
     else:
-        df_issues_all = pd.DataFrame(columns=["Date", "Batch_ID", "Material_ID", "Category", "Qty", "Cost", "Eth_Year", "Eth_Month"])
+        df_issues_all = pd.DataFrame(columns=["Date", "Batch_ID", "Material_ID", "Category", "Employee", "Qty", "Cost", "Eth_Year", "Eth_Month"])
 
     months_list = []
     if not df_pur.empty:
@@ -1654,7 +1656,6 @@ if authenticate():
                         if not df_selected.empty:
                             df_selected["Date (EC)"] = df_selected["Date"].apply(to_ethiopian)
 
-                            # Categorized Material Usage Summary for Batch
                             st.markdown(f"**📊 Material Usage by Category — Batch {selected_batch}**")
                             df_batch_cat = (
                                 df_selected.groupby("Category", as_index=False)
@@ -1712,12 +1713,12 @@ if authenticate():
                 st.info("No production records in this range.")
 
     # =====================================================================
-    # TAB: MATERIAL ISSUES (ONE-BY-ONE BREAKDOWN + ANALYSIS)
+    # TAB: MATERIAL ISSUES (ONE-BY-ONE BREAKDOWN + ANALYSIS + EMPLOYEE FILTER + PDF)
     # =====================================================================
     if "issues" in tab_map:
         with tab_map["issues"]:
             st.markdown("### 📋 Material Issues Breakdown & Analysis")
-            st.caption("Inspect every individual material issue record one by one alongside material, category, and batch/workshop analysis.")
+            st.caption("Inspect every individual material issue record one by one alongside material, employee, category, and batch/workshop analysis.")
 
             if not df_issues_all.empty:
                 df_iss_work = df_issues_all.copy()
@@ -1727,6 +1728,11 @@ if authenticate():
                     lambda r: str(r.get("Category", "")).strip() or mat_cat_map.get(r["Material_ID"], "Uncategorized"),
                     axis=1
                 )
+                if "Employee" not in df_iss_work.columns:
+                    df_iss_work["Employee"] = ""
+                df_iss_work["Employee"] = df_iss_work["Employee"].fillna("").astype(str).str.strip()
+                df_iss_work["Employee_Display"] = df_iss_work["Employee"].apply(lambda e: e if e else "Unassigned")
+
                 df_iss_work["Destination"] = df_iss_work.apply(
                     lambda r: f"Batch {str(r.get('Batch_ID', '')).strip().upper()}"
                     if pd.notna(r.get("Batch_ID")) and str(r.get("Batch_ID", "")).strip() != ""
@@ -1744,18 +1750,22 @@ if authenticate():
                 if use_date_win:
                     df_iss_work = df_iss_work[(df_iss_work["Date"] >= start_date) & (df_iss_work["Date"] <= end_date)].copy()
 
-                f1, f2, f3 = st.columns(3)
+                f1, f2, f3, f4 = st.columns(4)
                 mat_filter_opts = ["All Materials"] + sorted(df_iss_work["Material_Name"].dropna().unique().tolist())
+                emp_filter_opts = ["All Employees"] + sorted(df_iss_work["Employee_Display"].dropna().unique().tolist())
                 cat_filter_opts = ["All Categories"] + sorted(df_iss_work["Category"].dropna().unique().tolist())
                 dest_filter_opts = ["All Destinations", "Batch Production", "Workshop Overhead"]
 
                 sel_mat_f = f1.selectbox("Filter by Material:", mat_filter_opts, key="iss_f_mat")
-                sel_cat_f = f2.selectbox("Filter by Category:", cat_filter_opts, key="iss_f_cat")
-                sel_dest_f = f3.selectbox("Filter by Destination:", dest_filter_opts, key="iss_f_dest")
+                sel_emp_f = f2.selectbox("Filter by Employee:", emp_filter_opts, key="iss_f_emp")
+                sel_cat_f = f3.selectbox("Filter by Category:", cat_filter_opts, key="iss_f_cat")
+                sel_dest_f = f4.selectbox("Filter by Destination:", dest_filter_opts, key="iss_f_dest")
 
                 df_iss_view = df_iss_work.copy()
                 if sel_mat_f != "All Materials":
                     df_iss_view = df_iss_view[df_iss_view["Material_Name"] == sel_mat_f]
+                if sel_emp_f != "All Employees":
+                    df_iss_view = df_iss_view[df_iss_view["Employee_Display"] == sel_emp_f]
                 if sel_cat_f != "All Categories":
                     df_iss_view = df_iss_view[df_iss_view["Category"] == sel_cat_f]
                 if sel_dest_f != "All Destinations":
@@ -1785,10 +1795,9 @@ if authenticate():
                     m3.metric("Total FIFO Cost", f"ETB {tot_iss_cost:,.2f}")
                     m4.metric("Batch vs. Workshop", f"{safe_div(batch_iss_cost*100, tot_iss_cost, 0):.0f}% / {safe_div(ws_iss_cost*100, tot_iss_cost, 0):.0f}%")
 
-                    # --- 1. ONE-BY-ONE ISSUE INSPECTOR ---
                     st.markdown("#### 🔎 One-by-One Issue Inspector")
                     issue_labels = [
-                        f"#{int(r['Issue_Seq'])} | {r['Date (EC)']} | {r['Material_Name']} | {float(r['Qty']):,.0f} units | {r['Destination']} | ETB {float(r['Cost']):,.2f}"
+                        f"#{int(r['Issue_Seq'])} | {r['Date (EC)']} | {r['Material_Name']} | {r['Employee_Display']} | {float(r['Qty']):,.0f} units | {r['Destination']} | ETB {float(r['Cost']):,.2f}"
                         for _, r in df_iss_view.iterrows()
                     ]
                     picked_idx = st.selectbox(
@@ -1805,6 +1814,7 @@ if authenticate():
                     <div class="info-box">
                         <b>Issue #{int(picked_row['Issue_Seq'])} — {picked_row['Material_Name']}</b> ({picked_row['Material_ID']}) &bull; <i>{picked_row['Category']}</i><br>
                         <b>Date (EC):</b> {picked_row['Date (EC)']} &nbsp;|&nbsp;
+                        <b>Employee:</b> {picked_row['Employee_Display']} &nbsp;|&nbsp;
                         <b>Destination:</b> {picked_row['Destination']}<br>
                         <b>Issued Qty:</b> {float(picked_row['Qty']):,.0f} ({mat_share_this_issue:.1f}% of this material's total issued qty) &nbsp;|&nbsp;
                         <b>FIFO Cost:</b> ETB {float(picked_row['Cost']):,.2f} (Avg ETB {float(picked_row['Unit_FIFO_Cost']):,.2f}/unit) &nbsp;|&nbsp;
@@ -1812,14 +1822,13 @@ if authenticate():
                     </div>
                     """, unsafe_allow_html=True)
 
-                    # --- 2. FULL ONE-BY-ONE ISSUE BREAKDOWN TABLE ---
                     st.markdown("#### 📜 Complete One-by-One Material Issues Breakdown")
                     st.dataframe(
                         df_iss_view[[
                             "Issue_Seq", "Date (EC)", "Material_ID", "Material_Name",
-                            "Category", "Destination", "Qty", "Unit_FIFO_Cost",
-                            "Cost", "Cost_Share_%"
-                        ]].style.format({
+                            "Employee_Display", "Category", "Destination", "Qty",
+                            "Unit_FIFO_Cost", "Cost", "Cost_Share_%"
+                        ]].rename(columns={"Employee_Display": "Employee"}).style.format({
                             "Issue_Seq": "#{:d}",
                             "Qty": "{:,.0f}",
                             "Unit_FIFO_Cost": "ETB {:,.2f}",
@@ -1830,7 +1839,6 @@ if authenticate():
                         hide_index=True
                     )
 
-                    # --- 3. MATERIAL ISSUES ANALYSIS ---
                     st.divider()
                     st.markdown("#### 📊 Material Issues Analysis")
 
@@ -1904,6 +1912,29 @@ if authenticate():
                         }),
                         use_container_width=True,
                         hide_index=True
+                    )
+
+                    active_filters_desc = f"{sel_mat_f} | {sel_emp_f} | {sel_cat_f} | {sel_dest_f}"
+                    if use_date_win:
+                        active_filters_desc += f" ({filter_badge})"
+
+                    df_pdf_iss = df_iss_view.copy()
+                    df_pdf_iss["Employee"] = df_pdf_iss["Employee_Display"]
+                    issues_pdf_bytes = generate_material_issues_pdf(
+                        filter_summary=active_filters_desc,
+                        total_events=tot_iss_events,
+                        total_qty=tot_iss_qty,
+                        total_cost=tot_iss_cost,
+                        by_mat_df=df_by_mat,
+                        issues_df=df_pdf_iss
+                    )
+                    st.download_button(
+                        "📥 Download Material Issues Breakdown & Analysis (PDF)",
+                        data=issues_pdf_bytes,
+                        file_name="bed_solution_Material_Issues_Report.pdf",
+                        mime="application/pdf",
+                        type="primary",
+                        key="dl_mat_issues_pdf"
                     )
             else:
                 st.info("No material issue records found in Material_Issues.")
