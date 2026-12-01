@@ -1,180 +1,216 @@
-import base64
-import datetime
-import json
-import os
-from collections import defaultdict
-
-import gspread
+import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-import streamlit as st
-from fpdf import FPDF
+import datetime
+import gspread
+import json
+import base64
 from google.oauth2 import service_account
+from fpdf import FPDF
 from kenat import Kenat
+import os
+import urllib.request
+from collections import defaultdict
 
-# =====================================================================
-# CONSTANTS & HEADERS
-# =====================================================================
-_REQ_HDRS = [
-    "Request_ID", "Submitted_Date", "Submitted_By", "Supplier_Preference",
-    "Material_ID", "Material_Name", "Requested_Qty", "Est_Unit_Cost",
-    "Status", "Notes"
-]
-
-_ASSET_HEADERS = [
-    "Timestamp", "Category", "Asset_Name", "Movement",
-    "Qty", "Value_ETB", "Employee", "Condition", "Notes"
-]
-
-_DMG_EXP_HEADERS = [
-    "Timestamp", "Category", "Asset_Name",
-    "Qty", "Damage_Expense_ETB", "Employee", "Notes"
-]
-
-font_ready = os.path.exists("DejaVuSans.ttf") and os.path.exists("DejaVuSans-Bold.ttf")
-
-# =====================================================================
-# PAGE CONFIG & CUSTOM CSS
-# =====================================================================
 st.set_page_config(
-    page_title="bed solution — Operations & Financial Command",
-    page_icon="🛏️",
+    page_title="bed solution | Executive Command",
+    page_icon="🛋️",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
+# --- CONSTANTS & HEADERS ---
+_REQ_HDRS = [
+    "Request_ID", "Submitted_Date", "Submitted_By", "Supplier_Preference",
+    "Material_ID", "Material_Name", "Requested_Qty", "Est_Unit_Cost", "Status", "Notes"
+]
+
+_ASSET_HEADERS = [
+    "Date", "Asset_Type", "Asset_Name", "Movement",
+    "Qty", "Value_ETB", "Employee", "Condition", "Notes"
+]
+
+_DMG_EXP_HEADERS = [
+    "Date", "Asset_Type", "Asset_Name",
+    "Qty", "Damage_Expense_ETB", "Employee", "Notes"
+]
+
+# --- AUTO-DOWNLOAD FONTS ---
+font_ready = False
+try:
+    if not os.path.exists("DejaVuSans.ttf"):
+        urllib.request.urlretrieve("https://unpkg.com/dejavu-fonts-ttf@2.37/ttf/DejaVuSans.ttf", "DejaVuSans.ttf")
+    if not os.path.exists("DejaVuSans-Bold.ttf"):
+        urllib.request.urlretrieve("https://unpkg.com/dejavu-fonts-ttf@2.37/ttf/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf")
+    font_ready = os.path.exists("DejaVuSans.ttf") and os.path.exists("DejaVuSans-Bold.ttf")
+except Exception:
+    font_ready = False
+
+# --- REFINED EDITORIAL & EXECUTIVE INTERFACE CSS ---
 st.markdown("""
     <style>
-    .stApp {
-        background: radial-gradient(circle at top left, #152238 0%, #0B0F19 48%, #070A11 100%);
-        color: #F1F5F9;
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap');
+
+    html, body, [class*="css"] {
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
-    section[data-testid="stSidebar"] {
-        background: linear-gradient(180deg, #0E1525 0%, #090D16 100%);
-        border-right: 1px solid rgba(212, 175, 55, 0.22);
+
+    .stApp {
+        background: radial-gradient(circle at 15% 10%, rgba(31, 56, 100, 0.22) 0%, rgba(11, 13, 18, 1) 52%);
     }
+
+    /* Executive Top Banner */
     .exec-banner {
-        background: linear-gradient(135deg, rgba(26, 46, 82, 0.92) 0%, rgba(15, 23, 42, 0.95) 65%, rgba(30, 41, 59, 0.92) 100%);
-        border: 1px solid rgba(212, 175, 55, 0.35);
-        border-left: 5px solid #D4AF37;
-        border-radius: 14px;
-        padding: 20px 24px;
-        margin-bottom: 18px;
-        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.4);
+        background: linear-gradient(125deg, #121826 0%, #192844 55%, #11151f 100%);
+        border: 1px solid rgba(212, 175, 55, 0.28);
+        border-radius: 16px;
+        padding: 26px 32px;
+        margin-bottom: 22px;
+        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
+        position: relative;
+        overflow: hidden;
+    }
+    .exec-banner::before {
+        content: "";
+        position: absolute;
+        top: 0; left: 0; right: 0;
+        height: 3px;
+        background: linear-gradient(90deg, #D4AF37, #F3D26A, #1f3864);
     }
     .exec-kicker {
         font-size: 11px;
         font-weight: 700;
-        letter-spacing: 2px;
+        letter-spacing: 2.4px;
         text-transform: uppercase;
         color: #E5C158;
-        margin-bottom: 5px;
+        margin-bottom: 6px;
     }
     .golden-title {
-        font-size: 28px;
-        font-weight: 800;
-        letter-spacing: 0.3px;
-        background: linear-gradient(90deg, #FFF3C4 0%, #D4AF37 55%, #F3D26A 100%);
+        font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+        font-size: clamp(32px, 5vw, 56px) !important;
+        font-weight: 800 !important;
+        background: linear-gradient(135deg, #F7E199 0%, #D4AF37 55%, #B08A1E 100%);
         -webkit-background-clip: text;
         -webkit-text-fill-color: transparent;
-        margin: 0;
-        line-height: 1.15;
+        margin: 0 !important;
+        padding: 0 !important;
+        line-height: 1.08 !important;
+        letter-spacing: -0.02em;
     }
     .sub-title {
-        color: #94A3B8;
-        font-size: 13px;
-        margin: 5px 0 0 0;
+        color: #9AA6BC;
+        font-size: clamp(12px, 1.4vw, 15px);
+        letter-spacing: 2.2px;
+        text-transform: uppercase;
+        margin-top: 6px;
+        margin-bottom: 0;
+        font-weight: 600;
     }
 
-    /* Clean Sleek Number Cards */
-    .kpi-grid {
-        display: grid;
-        gap: 12px;
-        margin: 8px 0 16px 0;
-    }
-    .kpi-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .kpi-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-    .kpi-grid-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-
-    @media (max-width: 900px) {
-        .kpi-grid-3, .kpi-grid-4, .kpi-grid-5 {
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-        }
-    }
-
-    .kpi-card {
-        background: linear-gradient(180deg, rgba(20, 29, 46, 0.96) 0%, rgba(12, 18, 30, 0.98) 100%);
-        border: 1px solid rgba(148, 163, 184, 0.16);
+    /* Metric Cards */
+    .stMetric {
+        background: linear-gradient(145deg, rgba(24, 34, 54, 0.92) 0%, rgba(15, 19, 29, 0.96) 100%);
+        padding: 18px 20px;
+        border-radius: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.07);
         border-top: 3px solid #D4AF37;
-        border-radius: 12px;
-        padding: 14px 16px;
-        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
-        transition: transform 0.15s ease, border-color 0.15s ease;
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+        transition: transform 0.16s ease, border-color 0.16s ease;
     }
-    .kpi-card:hover {
-        transform: translateY(-1px);
+    .stMetric:hover {
+        transform: translateY(-2px);
         border-color: rgba(212, 175, 55, 0.45);
     }
-    .kpi-label {
-        font-size: 11.5px;
-        font-weight: 600;
-        letter-spacing: 0.5px;
-        color: #94A3B8;
-        margin-bottom: 6px;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+    .stMetric label {
+        color: #9AA6BC !important;
+        font-size: 12px !important;
+        font-weight: 600 !important;
+        letter-spacing: 0.4px;
+        text-transform: uppercase;
     }
-    .kpi-value {
-        font-size: 21px;
-        font-weight: 700;
-        color: #F8FAFC;
-        line-height: 1.2;
-        letter-spacing: -0.2px;
-    }
-    .kpi-sub {
-        font-size: 11.5px;
-        font-weight: 500;
-        color: #E5C158;
-        margin-top: 5px;
-    }
-    .kpi-sub-muted {
-        font-size: 11.5px;
-        color: #64748B;
-        margin-top: 5px;
+    .stMetric [data-testid="stMetricValue"] {
+        color: #F8FAFC !important;
+        font-size: 24px !important;
+        font-weight: 700 !important;
+        letter-spacing: -0.01em;
     }
 
+    /* Section Headers */
     .section-card {
-        background: rgba(17, 24, 39, 0.78);
-        border: 1px solid rgba(148, 163, 184, 0.16);
+        background: rgba(18, 23, 35, 0.78);
+        border: 1px solid rgba(255, 255, 255, 0.06);
         border-radius: 12px;
-        padding: 15px 18px;
-        margin-bottom: 14px;
+        padding: 16px 20px;
+        margin-bottom: 16px;
     }
+
+    /* Expanders & Dataframes */
+    div[data-testid="stExpander"] {
+        background: rgba(17, 22, 33, 0.85);
+        border: 1px solid rgba(212, 175, 55, 0.2);
+        border-radius: 12px;
+        margin-bottom: 12px;
+    }
+    div[data-testid="stDataFrame"] {
+        border-radius: 10px;
+        overflow: hidden;
+        border: 1px solid rgba(255, 255, 255, 0.07);
+    }
+
+    /* Wrapping Tabs */
+    div[data-baseweb="tab-list"] {
+        display: flex !important;
+        flex-wrap: wrap !important;
+        gap: 8px !important;
+        background: rgba(15, 19, 29, 0.75);
+        padding: 8px;
+        border-radius: 12px;
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        margin-bottom: 16px;
+    }
+    .stTabs [data-baseweb="tab"] {
+        height: auto !important;
+        white-space: nowrap !important;
+        background-color: transparent !important;
+        color: #A7B3C7 !important;
+        border-radius: 8px !important;
+        padding: 8px 14px !important;
+        font-size: 13px !important;
+        font-weight: 600 !important;
+    }
+    .stTabs [data-baseweb="tab"]:hover {
+        background-color: rgba(255, 255, 255, 0.05) !important;
+        color: #FFFFFF !important;
+    }
+    .stTabs [aria-selected="true"] {
+        background: linear-gradient(135deg, #1F3864 0%, #294982 100%) !important;
+        color: #F5D77F !important;
+        font-weight: 700 !important;
+        box-shadow: 0 4px 12px rgba(31, 56, 100, 0.45);
+    }
+
+    /* Status & Callout Boxes */
     .info-box {
-        background: rgba(31, 56, 100, 0.35);
-        color: #E2E8F0;
+        background: rgba(31, 56, 100, 0.24);
+        color: #DCE8FF;
         padding: 14px 16px;
         border-radius: 10px;
-        border-left: 4px solid #D4AF37;
-        margin-bottom: 16px;
+        border-left: 4px solid #4F8BF9;
+        margin-bottom: 14px;
         font-size: 13.5px;
-        line-height: 1.55;
     }
     .warn-box {
-        background: rgba(120, 53, 15, 0.35);
-        color: #FDE68A;
+        background: rgba(153, 27, 27, 0.22);
+        color: #FECACA;
         padding: 14px 16px;
         border-radius: 10px;
-        border-left: 4px solid #F59E0B;
+        border-left: 4px solid #EF4444;
         margin-bottom: 16px;
         font-size: 13.5px;
-        line-height: 1.5;
     }
     .health-ok {
-        background: rgba(20, 83, 45, 0.35);
+        background: rgba(20, 83, 45, 0.26);
         color: #BBF7D0;
         padding: 12px 16px;
         border-radius: 10px;
@@ -211,25 +247,6 @@ st.markdown("""
     }
     </style>
 """, unsafe_allow_html=True)
-
-def render_kpi_grid(cards, cols=4):
-    """Renders crisp, compact KPI cards. Each card is (label, value, sub_text_or_None, is_accent)."""
-    grid_cls = f"kpi-grid-{cols}" if cols in (3, 4, 5) else "kpi-grid-4"
-    html_items = []
-    for label, value, sub, accent in cards:
-        if sub:
-            sub_cls = "kpi-sub" if accent else "kpi-sub-muted"
-            sub_html = f'<div class="{sub_cls}">{sub}</div>'
-        else:
-            sub_html = ""
-        html_items.append(f"""
-            <div class="kpi-card">
-                <div class="kpi-label">{label}</div>
-                <div class="kpi-value">{value}</div>
-                {sub_html}
-            </div>
-        """)
-    st.markdown(f'<div class="kpi-grid {grid_cls}">{"".join(html_items)}</div>', unsafe_allow_html=True)
 
 # --- HELPERS ---
 def _resolve_sheet_url():
@@ -688,6 +705,7 @@ def generate_batch_pdf(batch_id, model_name, qty, total_cost, direct_cost, overh
     pdf.cell(0, 4, f"Direct Cost: ETB {direct_cost:,.2f}     |     Allocated Overhead: ETB {overhead:,.2f}", ln=True, align="C")
     pdf.ln(6)
 
+    # --- CATEGORIZED MATERIAL USAGE SUMMARY IN BATCH PDF ---
     pdf.set_font(f_name, "B", 11); pdf.set_text_color(*NAVY)
     pdf.cell(0, 8, f"Material Usage by Category (Batch {batch_id})", ln=True)
 
@@ -790,74 +808,6 @@ def generate_workshop_overhead_pdf(month_label, total_consumable, total_produced
                 f"{float(r['Cost']):,.2f}"
             ])
     _draw_table(pdf, f_name, det_headers, det_rows, font_size=7)
-
-    return bytes(pdf.output())
-
-def generate_material_issues_pdf(filter_summary, total_events, total_qty, total_cost, by_mat_df, issues_df):
-    pdf = _init_pdf(font_ready); f_name = pdf.font_name; pdf.add_page()
-    _draw_report_header(pdf, f_name, "Material Issues Breakdown & Analysis", f"Filter: {filter_summary}")
-
-    NAVY, GOLD = (31, 56, 100), (212, 175, 55)
-    LIGHT_GRAY, DARK = (245, 247, 250), (50, 50, 50)
-
-    info_y = pdf.get_y()
-    pdf.set_fill_color(*LIGHT_GRAY); pdf.set_draw_color(*GOLD); pdf.set_line_width(0.4)
-    pdf.rect(10, info_y, pdf.w - 20, 22, "DF")
-    pdf.set_fill_color(*GOLD); pdf.rect(10, info_y, 3, 22, "F")
-
-    pdf.set_xy(18, info_y + 3); pdf.set_font(f_name, "B", 9); pdf.set_text_color(*NAVY)
-    pdf.cell(0, 6, "MATERIAL ISSUES SUMMARY", align="L")
-    pdf.set_draw_color(*GOLD); pdf.line(18, info_y + 10, pdf.w - 14, info_y + 10)
-
-    pdf.set_font(f_name, "", 8.5); pdf.set_text_color(*DARK)
-    pdf.set_xy(20, info_y + 13)
-    pdf.cell(0, 5, f"Individual Issues: {total_events:,}   |   Total Qty Issued: {total_qty:,.0f}   |   Total FIFO Cost: ETB {total_cost:,.2f}")
-
-    pdf.set_y(info_y + 25); _draw_total_box(pdf, f_name, "Total Issued Cost (FIFO)", total_cost); pdf.ln(6)
-
-    pdf.set_font(f_name, "B", 11); pdf.set_text_color(*NAVY)
-    pdf.cell(0, 8, "Per-Material Issues Analysis", ln=True)
-
-    mat_headers = ["Material Name", "Category", "Issues", "Total Qty", "Avg/Issue", "Total Cost (ETB)", "Share %"]
-    mat_rows = []
-    if not by_mat_df.empty:
-        for _, r in by_mat_df.iterrows():
-            mat_rows.append([
-                str(r["Material_Name"]),
-                str(r["Category"]),
-                f"{int(r['Issue_Count']):,}",
-                f"{float(r['Total_Qty_Issued']):,.0f}",
-                f"{float(r['Avg_Qty_Per_Issue']):,.1f}",
-                f"{float(r['Total_FIFO_Cost']):,.2f}",
-                f"{float(r['Cost_Share_%']):.1f}%"
-            ])
-    _draw_table(pdf, f_name, mat_headers, mat_rows, font_size=7.5)
-    pdf.ln(6)
-
-    pdf.set_font(f_name, "B", 11); pdf.set_text_color(*NAVY)
-    pdf.cell(0, 8, "One-by-One Material Issues Breakdown", ln=True)
-
-    has_emp = "Employee" in issues_df.columns and issues_df["Employee"].astype(str).str.strip().ne("").any()
-    if has_emp:
-        det_headers = ["#", "Date (EC)", "Material", "Employee", "Destination", "Qty", "Cost (ETB)", "Share %"]
-    else:
-        det_headers = ["#", "Date (EC)", "Material", "Category", "Destination", "Qty", "Cost (ETB)", "Share %"]
-
-    det_rows = []
-    if not issues_df.empty:
-        for _, r in issues_df.iterrows():
-            mid_col = str(r.get("Employee", "")) if has_emp else str(r.get("Category", ""))
-            det_rows.append([
-                f"#{int(r['Issue_Seq'])}",
-                str(r["Date (EC)"]),
-                str(r["Material_Name"]),
-                mid_col,
-                str(r["Destination"]),
-                f"{float(r['Qty']):,.0f}",
-                f"{float(r['Cost']):,.2f}",
-                f"{float(r['Cost_Share_%']):.1f}%"
-            ])
-    _draw_table(pdf, f_name, det_headers, det_rows, font_size=6.5)
 
     return bytes(pdf.output())
 
@@ -1330,16 +1280,6 @@ if authenticate():
 
     mat_cat_map = get_material_category_map(df_mat)
 
-    # Detect employee column (including 'Employee ID' from Material_Issues sheet)
-    emp_col_issues = None
-    for candidate_emp in [
-        "Employee ID", "Employee_ID", "Employee", "Employee_Name",
-        "Issued_To", "Maker", "Worker", "Staff", "Technician"
-    ]:
-        if candidate_emp in df_issues.columns:
-            emp_col_issues = candidate_emp
-            break
-
     # --- FIXED FIFO ENGINE ---
     layers = []
     if not df_op_stock.empty:
@@ -1375,11 +1315,6 @@ if authenticate():
             m_id = issue["Material_ID"]
             qty_needed = float(issue["Qty"])
             batch_id = issue["Batch_ID"]
-            emp_val = ""
-            if emp_col_issues:
-                raw_e = str(issue.get(emp_col_issues, "")).strip()
-                emp_val = "" if raw_e.lower() in ("nan", "none", "<na>", "<pd.na>") else raw_e
-
             cost = 0.0
             if m_id not in current_stock:
                 current_stock[m_id] = 0.0
@@ -1402,14 +1337,13 @@ if authenticate():
                 batch_issue_details.append({
                     "Date": issue["Date"], "Batch_ID": b_key,
                     "Material_ID": m_id, "Category": m_cat,
-                    "Employee": emp_val,
                     "Qty": float(issue["Qty"]), "Cost": cost
                 })
             else:
                 workshop_issues.append({
                     "Date": issue["Date"], "Cost": cost,
                     "Qty": float(issue["Qty"]), "Material_ID": m_id,
-                    "Category": m_cat, "Employee": emp_val
+                    "Category": m_cat
                 })
 
     # --- CALCULATE PRODUCTION ---
@@ -1432,7 +1366,7 @@ if authenticate():
             df_prod["Status"] = "In Progress"
 
     # --- MONTHLY OVERHEAD ABSORPTION ---
-    df_workshop = pd.DataFrame(workshop_issues) if workshop_issues else pd.DataFrame(columns=["Date", "Cost", "Qty", "Material_ID", "Category", "Employee"])
+    df_workshop = pd.DataFrame(workshop_issues) if workshop_issues else pd.DataFrame(columns=["Date", "Cost", "Qty", "Material_ID", "Category"])
     if not df_workshop.empty:
         df_workshop["Eth_Year"] = df_workshop["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
         df_workshop["Eth_Month"] = df_workshop["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
@@ -1544,7 +1478,7 @@ if authenticate():
         df_issues_all["Eth_Year"] = df_issues_all["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
         df_issues_all["Eth_Month"] = df_issues_all["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
     else:
-        df_issues_all = pd.DataFrame(columns=["Date", "Batch_ID", "Material_ID", "Category", "Employee", "Qty", "Cost", "Eth_Year", "Eth_Month"])
+        df_issues_all = pd.DataFrame(columns=["Date", "Batch_ID", "Material_ID", "Category", "Qty", "Cost", "Eth_Year", "Eth_Month"])
 
     months_list = []
     if not df_pur.empty:
@@ -1631,14 +1565,14 @@ if authenticate():
             total_payables = sum(v for v in supplier_balances.values() if v > 0)
             inv_value = sum(float(row["Qty"]) * float(row["Unit_Cost"]) for _, row in df_layers.iterrows() if float(row["Qty"]) > 0) if not df_layers.empty else 0.0
 
-            render_kpi_grid([
-                ("Revenue", f"ETB {total_rev:,.0f}", None, False),
-                ("True COGS", f"ETB {total_cogs:,.0f}", None, False),
-                ("Gross Profit", f"ETB {total_profit:,.0f}", f"{margin:.1f}% Margin", True),
-                ("Inventory Value", f"ETB {inv_value:,.0f}", "Active FIFO", False),
-                ("Open Payables", f"ETB {total_payables:,.0f}", "Supplier Credit", False),
-            ], cols=5)
+            c1, c2, c3, c4, c5 = st.columns(5)
+            c1.metric("Revenue", f"ETB {total_rev:,.0f}")
+            c2.metric("True COGS", f"ETB {total_cogs:,.0f}")
+            c3.metric("Gross Profit", f"ETB {total_profit:,.0f}", delta=f"{margin:.1f}% Margin")
+            c4.metric("Inventory Value", f"ETB {inv_value:,.0f}")
+            c5.metric("Open Payables", f"ETB {total_payables:,.0f}")
 
+            st.markdown("")
             c_left, c_right = st.columns(2)
             with c_left:
                 st.markdown("#### Top Selling bed Models")
@@ -1675,11 +1609,10 @@ if authenticate():
                 if len(zero_cost_batches) > 0:
                     st.info(f"ℹ️ Note: Batches {', '.join(zero_cost_batches)} have ETB 0 direct material cost. Make sure materials are issued with the matching Batch_ID in Material_Issues.")
 
-                render_kpi_grid([
-                    ("Total Units Produced", f"{df_prod_filt['Qty_Produced'].sum():,.0f}", "beds", False),
-                    ("Direct Material Cost", f"ETB {df_prod_filt['Direct_Mat_Cost'].sum():,.2f}", "FIFO", True),
-                    ("Absorbed Workshop Overhead", f"ETB {df_prod_filt['Absorbed_Overhead_Cost'].sum():,.2f}", "Monthly Pool", False),
-                ], cols=3)
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Total Units Produced", f"{df_prod_filt['Qty_Produced'].sum():,.0f}")
+                c2.metric("Direct Material Cost", f"ETB {df_prod_filt['Direct_Mat_Cost'].sum():,.2f}")
+                c3.metric("Absorbed Workshop Overhead", f"ETB {df_prod_filt['Absorbed_Overhead_Cost'].sum():,.2f}")
 
                 df_prod_disp = df_prod_filt.copy()
                 df_prod_disp["Date (EC)"] = df_prod_disp["Date"].apply(to_ethiopian)
@@ -1721,6 +1654,7 @@ if authenticate():
                         if not df_selected.empty:
                             df_selected["Date (EC)"] = df_selected["Date"].apply(to_ethiopian)
 
+                            # Categorized Material Usage Summary for Batch
                             st.markdown(f"**📊 Material Usage by Category — Batch {selected_batch}**")
                             df_batch_cat = (
                                 df_selected.groupby("Category", as_index=False)
@@ -1756,11 +1690,10 @@ if authenticate():
                             direct_cost = df_selected["Cost"].sum()
                             total_b_cost = direct_cost + batch_overhead
 
-                            render_kpi_grid([
-                                ("Direct Material Cost", f"ETB {direct_cost:,.2f}", None, False),
-                                ("Allocated Overhead", f"ETB {batch_overhead:,.2f}", None, False),
-                                ("Total Batch Cost", f"ETB {total_b_cost:,.2f}", "True Cost", True),
-                            ], cols=3)
+                            c_direct, c_overhead, c_total = st.columns(3)
+                            c_direct.metric("Direct Material Cost", f"ETB {direct_cost:,.2f}")
+                            c_overhead.metric("Allocated Workshop Overhead", f"ETB {batch_overhead:,.2f}")
+                            c_total.metric("Total Batch Cost", f"ETB {total_b_cost:,.2f}")
 
                             model_n = b_slice["Model_Name"].values[0] if not b_slice.empty else "Unknown"
                             qty_p = b_slice["Qty_Produced"].values[0] if not b_slice.empty else 0
@@ -1778,7 +1711,7 @@ if authenticate():
             else:
                 st.info("No production records in this range.")
 
-    # =====================================================================
+   # =====================================================================
     # TAB: MATERIAL ISSUES (ONE-BY-ONE BREAKDOWN + ANALYSIS + EMPLOYEE FILTER + PDF)
     # =====================================================================
     if "issues" in tab_map:
@@ -2382,11 +2315,10 @@ if authenticate():
 
             dmg_exp_total = float(clean_numeric_col(df_dmg["Damage_Expense_ETB"], 0.0).sum()) if not df_dmg.empty else 0.0
 
-            render_kpi_grid([
-                ("Assets / Machinery In", f"ETB {in_val:,.2f}", "Inbound", False),
-                ("Assets / Machinery Out", f"ETB {out_val:,.2f}", "Outbound", False),
-                ("Total Damage Expenses", f"ETB {dmg_exp_total:,.2f}", "Write-offs", True),
-            ], cols=3)
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Assets / Machinery In Value", f"ETB {in_val:,.2f}")
+            m2.metric("Assets / Machinery Out Value", f"ETB {out_val:,.2f}")
+            m3.metric("Total Damage Expenses", f"ETB {dmg_exp_total:,.2f}")
 
             st.markdown("#### 📋 Asset & Machinery In / Out Log")
             if not df_assets.empty:
@@ -2499,12 +2431,11 @@ if authenticate():
 
                 df_per_mat = pd.DataFrame(per_mat_data).sort_values(by="Material_Name") if per_mat_data else pd.DataFrame()
 
-                render_kpi_grid([
-                    ("Opening Stock", f"{tot_op:,.0f} units", f"ETB {tot_op_val:,.2f}", False),
-                    ("Stock In", f"+{tot_in:,.0f} units", f"ETB {tot_in_val:,.2f}", False),
-                    ("Stock Out", f"-{tot_out:,.0f} units", f"ETB {tot_out_val:,.2f}", False),
-                    ("Closing Stock", f"{tot_clo:,.0f} units", f"ETB {tot_clo_val:,.2f}", True),
-                ], cols=4)
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Opening Stock", f"{tot_op:,.0f} units", f"ETB {tot_op_val:,.2f}")
+                c2.metric("Stock In", f"+{tot_in:,.0f} units", f"ETB {tot_in_val:,.2f}")
+                c3.metric("Stock Out", f"-{tot_out:,.0f} units", f"ETB {tot_out_val:,.2f}")
+                c4.metric("Closing Stock", f"{tot_clo:,.0f} units", f"ETB {tot_clo_val:,.2f}")
 
                 if not df_per_mat.empty:
                     st.markdown("**Per-Material Reconciliation Table:**")
@@ -2594,12 +2525,11 @@ if authenticate():
                     "Supplier_ID", "Supplier_Name", "Opening_Bal", "New_Credit", "Payments", "Closing_Bal"
                 ])
 
-                render_kpi_grid([
-                    ("Opening Payable", f"ETB {op_bal_global:,.2f}", None, False),
-                    ("New Credit", f"ETB {cr_val_global:,.2f}", "(+)", False),
-                    ("Payments", f"ETB {pay_val_global:,.2f}", "(-)", False),
-                    ("Closing Payable", f"ETB {clo_bal_global:,.2f}", "Balance", True),
-                ], cols=4)
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Opening Payable", f"ETB {op_bal_global:,.2f}")
+                c2.metric("New Credit", f"ETB {cr_val_global:,.2f}")
+                c3.metric("Payments", f"ETB {pay_val_global:,.2f}")
+                c4.metric("Closing Payable", f"ETB {clo_bal_global:,.2f}")
 
                 if not df_sup_sum.empty:
                     st.markdown("**Per-Supplier Summary:**")
@@ -2818,9 +2748,7 @@ if authenticate():
                 )
 
                 total_pr_cost = float(df_cart["Total_Cost"].sum())
-                render_kpi_grid([
-                    ("Total Estimated Purchase Cost", f"ETB {total_pr_cost:,.2f}", f"{len(df_cart)} item(s) in cart", True),
-                ], cols=3)
+                st.metric("Total Estimated Purchase Cost", f"ETB {total_pr_cost:,.2f}")
                 st.divider()
 
                 c_form1, c_form2 = st.columns(2)
@@ -3224,11 +3152,10 @@ if authenticate():
                     best_model = model_econ.iloc[0]
                     worst_margin_row = model_econ.sort_values(by="Margin_%", ascending=True).iloc[0]
 
-                    render_kpi_grid([
-                        ("Top Profit Driver", str(best_model["Model_Name"]), f"ETB {best_model['Gross_Profit']:,.0f}", True),
-                        ("Highest Unit Profit", f"ETB {model_econ['Profit_Per_Unit'].max():,.2f}", "Per bed", False),
-                        ("Tightest Margin Model", str(worst_margin_row["Model_Name"]), f"{worst_margin_row['Margin_%']:.1f}% margin", False),
-                    ], cols=3)
+                    k1, k2, k3 = st.columns(3)
+                    k1.metric("Top Profit Driver", str(best_model["Model_Name"]), f"ETB {best_model['Gross_Profit']:,.0f}")
+                    k2.metric("Highest Unit Profit", f"ETB {model_econ['Profit_Per_Unit'].max():,.2f}", "Per bed")
+                    k3.metric("Tightest Margin Model", str(worst_margin_row["Model_Name"]), f"{worst_margin_row['Margin_%']:.1f}% margin")
 
                     fig_econ = go.Figure()
                     fig_econ.add_trace(go.Bar(x=model_econ["Model_Name"], y=model_econ["Gross_Profit"], name="Gross Profit (ETB)", marker_color="#D4AF37"))
@@ -3302,9 +3229,7 @@ if authenticate():
 
                     df_runway = pd.DataFrame(runway_rows)
                     urgent_count = df_runway[df_runway["Status"].str.contains("Out|Reorder|Low", regex=True)].shape[0]
-                    render_kpi_grid([
-                        ("Materials Needing Attention", f"{urgent_count} of {len(df_runway)}", "Out / Reorder / Low", True),
-                    ], cols=3)
+                    st.metric("Materials Needing Attention", f"{urgent_count} of {len(df_runway)}")
 
                     df_runway_sorted = df_runway.sort_values(by=["Est_Days_Left", "On_Hand_Qty"], ascending=[True, True])
                     chart_runway = df_runway_sorted[df_runway_sorted["Est_Days_Left"] < 999.0].head(15)
@@ -3422,9 +3347,7 @@ if authenticate():
                             })
 
                         df_cap = pd.DataFrame(cap_rows).sort_values(by="FIFO_Value_ETB", ascending=False)
-                        render_kpi_grid([
-                            ("Total Active FIFO Stock Value", f"ETB {df_cap['FIFO_Value_ETB'].sum():,.2f}", f"{len(df_cap)} active SKU(s)", True),
-                        ], cols=3)
+                        st.metric("Total Active FIFO Stock Value", f"ETB {df_cap['FIFO_Value_ETB'].sum():,.2f}")
 
                         fig_cap = px.bar(
                             df_cap.head(15), x="FIFO_Value_ETB", y="Material_Name", orientation="h",
