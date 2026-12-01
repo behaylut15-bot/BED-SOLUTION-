@@ -1788,11 +1788,12 @@ if authenticate():
                         lambda c: safe_div(float(c) * 100.0, tot_iss_cost, 0.0)
                     )
 
-                    m1, m2, m3, m4 = st.columns(4)
-                    m1.metric("Individual Issues", f"{tot_iss_events:,}")
-                    m2.metric("Total Qty Issued", f"{tot_iss_qty:,.0f}")
-                    m3.metric("Total FIFO Cost", f"ETB {tot_iss_cost:,.2f}")
-                    m4.metric("Batch vs. Workshop", f"{safe_div(batch_iss_cost*100, tot_iss_cost, 0):.0f}% / {safe_div(ws_iss_cost*100, tot_iss_cost, 0):.0f}%")
+                    render_kpi_grid([
+                        ("Individual Issues", f"{tot_iss_events:,}", "Records", False),
+                        ("Total Qty Issued", f"{tot_iss_qty:,.0f}", "Units", False),
+                        ("Total FIFO Cost", f"ETB {tot_iss_cost:,.2f}", "Direct + OH", True),
+                        ("Batch vs. Workshop", f"{safe_div(batch_iss_cost*100, tot_iss_cost, 0):.0f}% / {safe_div(ws_iss_cost*100, tot_iss_cost, 0):.0f}%", "Cost Share", False),
+                    ], cols=4)
 
                     st.markdown("#### 🔎 One-by-One Issue Inspector")
                     issue_labels = [
@@ -1937,6 +1938,8 @@ if authenticate():
                     )
             else:
                 st.info("No material issue records found in Material_Issues.")
+
+    # --- TAB: SALES & COGS ---
     # --- TAB: SALES & COGS ---
     if "sales" in tab_map:
         with tab_map["sales"]:
