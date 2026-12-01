@@ -1518,6 +1518,7 @@ if authenticate():
     ALL_TABS = [
         ("exec", "📊 Exec Summary"),
         ("prod", "🏭 Production"),
+        ("issues", "📋 Material Issues"),
         ("sales", "🛒 Sales & Income Statement"),
         ("inv", "📦 Inventory"),
         ("assets", "🛠️ Assets & Machinery"),
@@ -1709,6 +1710,203 @@ if authenticate():
                             st.info(f"No direct material issues recorded for batch {selected_batch}.")
             else:
                 st.info("No production records in this range.")
+
+    # =====================================================================
+    # TAB: MATERIAL ISSUES (ONE-BY-ONE BREAKDOWN + ANALYSIS)
+    # =====================================================================
+    if "issues" in tab_map:
+        with tab_map["issues"]:
+            st.markdown("### 📋 Material Issues Breakdown & Analysis")
+            st.caption("Inspect every individual material issue record one by one alongside material, category, and batch/workshop analysis.")
+
+            if not df_issues_all.empty:
+                df_iss_work = df_issues_all.copy()
+                mat_name_map = dict(zip(df_mat["Material_ID"], df_mat["Material_Name"])) if not df_mat.empty else {}
+                df_iss_work["Material_Name"] = df_iss_work["Material_ID"].map(lambda x: mat_name_map.get(x, x))
+                df_iss_work["Category"] = df_iss_work.apply(
+                    lambda r: str(r.get("Category", "")).strip() or mat_cat_map.get(r["Material_ID"], "Uncategorized"),
+                    axis=1
+                )
+                df_iss_work["Destination"] = df_iss_work.apply(
+                    lambda r: f"Batch {str(r.get('Batch_ID', '')).strip().upper()}"
+                    if pd.notna(r.get("Batch_ID")) and str(r.get("Batch_ID", "")).strip() != ""
+                    else "Workshop Overhead",
+                    axis=1
+                )
+                df_iss_work["Issue_Type"] = df_iss_work["Destination"].apply(
+                    lambda d: "Batch Production" if d.startswith("Batch ") else "Workshop Overhead"
+                )
+                df_iss_work["Date"] = pd.to_datetime(df_iss_work["Date"], errors="coerce")
+                df_iss_work = df_iss_work.sort_values(by="Date", ascending=True).reset_index(drop=True)
+                df_iss_work["Issue_Seq"] = df_iss_work.index + 1
+
+                use_date_win = st.checkbox("Apply Sidebar Ethiopian Date Window to Material Issues", value=False, key="iss_use_date_win")
+                if use_date_win:
+                    df_iss_work = df_iss_work[(df_iss_work["Date"] >= start_date) & (df_iss_work["Date"] <= end_date)].copy()
+
+                f1, f2, f3 = st.columns(3)
+                mat_filter_opts = ["All Materials"] + sorted(df_iss_work["Material_Name"].dropna().unique().tolist())
+                cat_filter_opts = ["All Categories"] + sorted(df_iss_work["Category"].dropna().unique().tolist())
+                dest_filter_opts = ["All Destinations", "Batch Production", "Workshop Overhead"]
+
+                sel_mat_f = f1.selectbox("Filter by Material:", mat_filter_opts, key="iss_f_mat")
+                sel_cat_f = f2.selectbox("Filter by Category:", cat_filter_opts, key="iss_f_cat")
+                sel_dest_f = f3.selectbox("Filter by Destination:", dest_filter_opts, key="iss_f_dest")
+
+                df_iss_view = df_iss_work.copy()
+                if sel_mat_f != "All Materials":
+                    df_iss_view = df_iss_view[df_iss_view["Material_Name"] == sel_mat_f]
+                if sel_cat_f != "All Categories":
+                    df_iss_view = df_iss_view[df_iss_view["Category"] == sel_cat_f]
+                if sel_dest_f != "All Destinations":
+                    df_iss_view = df_iss_view[df_iss_view["Issue_Type"] == sel_dest_f]
+
+                if df_iss_view.empty:
+                    st.info("No material issue records match the selected filters.")
+                else:
+                    tot_iss_events = len(df_iss_view)
+                    tot_iss_qty = float(df_iss_view["Qty"].sum())
+                    tot_iss_cost = float(df_iss_view["Cost"].sum())
+                    batch_iss_cost = float(df_iss_view[df_iss_view["Issue_Type"] == "Batch Production"]["Cost"].sum())
+                    ws_iss_cost = float(df_iss_view[df_iss_view["Issue_Type"] == "Workshop Overhead"]["Cost"].sum())
+
+                    df_iss_view = df_iss_view.copy()
+                    df_iss_view["Date (EC)"] = df_iss_view["Date"].apply(to_ethiopian)
+                    df_iss_view["Unit_FIFO_Cost"] = df_iss_view.apply(
+                        lambda r: safe_div(r["Cost"], r["Qty"], 0.0), axis=1
+                    )
+                    df_iss_view["Cost_Share_%"] = df_iss_view["Cost"].apply(
+                        lambda c: safe_div(float(c) * 100.0, tot_iss_cost, 0.0)
+                    )
+
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Individual Issues", f"{tot_iss_events:,}")
+                    m2.metric("Total Qty Issued", f"{tot_iss_qty:,.0f}")
+                    m3.metric("Total FIFO Cost", f"ETB {tot_iss_cost:,.2f}")
+                    m4.metric("Batch vs. Workshop", f"{safe_div(batch_iss_cost*100, tot_iss_cost, 0):.0f}% / {safe_div(ws_iss_cost*100, tot_iss_cost, 0):.0f}%")
+
+                    # --- 1. ONE-BY-ONE ISSUE INSPECTOR ---
+                    st.markdown("#### 🔎 One-by-One Issue Inspector")
+                    issue_labels = [
+                        f"#{int(r['Issue_Seq'])} | {r['Date (EC)']} | {r['Material_Name']} | {float(r['Qty']):,.0f} units | {r['Destination']} | ETB {float(r['Cost']):,.2f}"
+                        for _, r in df_iss_view.iterrows()
+                    ]
+                    picked_idx = st.selectbox(
+                        "Step through individual issue records one by one:",
+                        range(len(issue_labels)),
+                        format_func=lambda i: issue_labels[i],
+                        key="iss_one_by_one_picker"
+                    )
+                    picked_row = df_iss_view.iloc[picked_idx]
+                    mat_total_qty_all = float(df_iss_work[df_iss_work["Material_ID"] == picked_row["Material_ID"]]["Qty"].sum())
+                    mat_share_this_issue = safe_div(float(picked_row["Qty"]) * 100.0, mat_total_qty_all, 0.0)
+
+                    st.markdown(f"""
+                    <div class="info-box">
+                        <b>Issue #{int(picked_row['Issue_Seq'])} — {picked_row['Material_Name']}</b> ({picked_row['Material_ID']}) &bull; <i>{picked_row['Category']}</i><br>
+                        <b>Date (EC):</b> {picked_row['Date (EC)']} &nbsp;|&nbsp;
+                        <b>Destination:</b> {picked_row['Destination']}<br>
+                        <b>Issued Qty:</b> {float(picked_row['Qty']):,.0f} ({mat_share_this_issue:.1f}% of this material's total issued qty) &nbsp;|&nbsp;
+                        <b>FIFO Cost:</b> ETB {float(picked_row['Cost']):,.2f} (Avg ETB {float(picked_row['Unit_FIFO_Cost']):,.2f}/unit) &nbsp;|&nbsp;
+                        <b>Share of Filtered Cost:</b> {float(picked_row['Cost_Share_%']):.1f}%
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                    # --- 2. FULL ONE-BY-ONE ISSUE BREAKDOWN TABLE ---
+                    st.markdown("#### 📜 Complete One-by-One Material Issues Breakdown")
+                    st.dataframe(
+                        df_iss_view[[
+                            "Issue_Seq", "Date (EC)", "Material_ID", "Material_Name",
+                            "Category", "Destination", "Qty", "Unit_FIFO_Cost",
+                            "Cost", "Cost_Share_%"
+                        ]].style.format({
+                            "Issue_Seq": "#{:d}",
+                            "Qty": "{:,.0f}",
+                            "Unit_FIFO_Cost": "ETB {:,.2f}",
+                            "Cost": "ETB {:,.2f}",
+                            "Cost_Share_%": "{:.1f}%"
+                        }),
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    # --- 3. MATERIAL ISSUES ANALYSIS ---
+                    st.divider()
+                    st.markdown("#### 📊 Material Issues Analysis")
+
+                    df_by_mat = (
+                        df_iss_view.groupby(["Material_ID", "Material_Name", "Category"], as_index=False)
+                        .agg(
+                            Issue_Count=("Qty", "count"),
+                            Total_Qty_Issued=("Qty", "sum"),
+                            Total_FIFO_Cost=("Cost", "sum")
+                        )
+                        .sort_values(by="Total_FIFO_Cost", ascending=False)
+                    )
+                    df_by_mat["Avg_Qty_Per_Issue"] = df_by_mat.apply(
+                        lambda r: safe_div(r["Total_Qty_Issued"], r["Issue_Count"], 0.0), axis=1
+                    )
+                    df_by_mat["Cost_Share_%"] = df_by_mat["Total_FIFO_Cost"].apply(
+                        lambda c: safe_div(float(c) * 100.0, tot_iss_cost, 0.0)
+                    )
+
+                    top_cost_mat = df_by_mat.iloc[0]
+                    most_freq_mat = df_by_mat.sort_values(by="Issue_Count", ascending=False).iloc[0]
+                    st.markdown(f"""
+                    <div class="section-card">
+                        <b>Key Analytical Takeaways:</b><br>
+                        • <b>Highest Cost Driver:</b> <b>{top_cost_mat['Material_Name']}</b> accounts for <b>ETB {float(top_cost_mat['Total_FIFO_Cost']):,.2f}</b> (<b>{float(top_cost_mat['Cost_Share_%']):.1f}%</b>) across <b>{int(top_cost_mat['Issue_Count'])}</b> issue(s).<br>
+                        • <b>Most Frequently Issued:</b> <b>{most_freq_mat['Material_Name']}</b> was issued <b>{int(most_freq_mat['Issue_Count'])}</b> time(s) (avg <b>{float(most_freq_mat['Avg_Qty_Per_Issue']):,.1f}</b> units/issue).<br>
+                        • <b>Allocation Split:</b> Direct Batch Production accounts for <b>ETB {batch_iss_cost:,.2f}</b> while Workshop Overhead accounts for <b>ETB {ws_iss_cost:,.2f}</b>.
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                    ch1, ch2 = st.columns(2)
+                    with ch1:
+                        fig_m_cost = px.bar(
+                            df_by_mat.head(12),
+                            x="Total_FIFO_Cost",
+                            y="Material_Name",
+                            orientation="h",
+                            color="Total_FIFO_Cost",
+                            color_continuous_scale=["#1F3864", "#4A89DC", "#D4AF37"],
+                            title="Top Materials by FIFO Issue Cost (ETB)"
+                        )
+                        fig_m_cost.update_layout(yaxis={"categoryorder": "total ascending"})
+                        st.plotly_chart(style_plotly_chart(fig_m_cost), use_container_width=True)
+
+                    with ch2:
+                        df_by_dest = (
+                            df_iss_view.groupby("Issue_Type", as_index=False)
+                            .agg(Issues=("Qty", "count"), Qty=("Qty", "sum"), Cost=("Cost", "sum"))
+                        )
+                        fig_dest = px.pie(
+                            df_by_dest,
+                            values="Cost",
+                            names="Issue_Type",
+                            title="Issue Cost Share: Batch vs. Workshop",
+                            color_discrete_sequence=["#D4AF37", "#4A89DC"]
+                        )
+                        st.plotly_chart(style_plotly_chart(fig_dest), use_container_width=True)
+
+                    st.markdown("**Per-Material Analytical Summary:**")
+                    st.dataframe(
+                        df_by_mat[[
+                            "Material_Name", "Category", "Issue_Count",
+                            "Total_Qty_Issued", "Avg_Qty_Per_Issue",
+                            "Total_FIFO_Cost", "Cost_Share_%"
+                        ]].style.format({
+                            "Issue_Count": "{:,.0f}",
+                            "Total_Qty_Issued": "{:,.0f}",
+                            "Avg_Qty_Per_Issue": "{:,.1f}",
+                            "Total_FIFO_Cost": "ETB {:,.2f}",
+                            "Cost_Share_%": "{:.1f}%"
+                        }),
+                        use_container_width=True,
+                        hide_index=True
+                    )
+            else:
+                st.info("No material issue records found in Material_Issues.")
 
     # --- TAB: SALES & COGS ---
     if "sales" in tab_map:
