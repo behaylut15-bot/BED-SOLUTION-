@@ -1711,13 +1711,13 @@ if authenticate():
             else:
                 st.info("No production records in this range.")
 
- # =====================================================================
-    # TAB: MATERIAL ISSUES (ONE-BY-ONE BREAKDOWN + ANALYSIS + EMPLOYEE FILTER + PDF)
+    # =====================================================================
+    # TAB: MATERIAL ISSUES (ONE-BY-ONE BREAKDOWN + ANALYSIS)
     # =====================================================================
     if "issues" in tab_map:
         with tab_map["issues"]:
             st.markdown("### 📋 Material Issues Breakdown & Analysis")
-            st.caption("Inspect every individual material issue record one by one alongside material, employee, category, and batch/workshop analysis.")
+            st.caption("Inspect every individual material issue record one by one alongside material, category, and batch/workshop analysis.")
 
             if not df_issues_all.empty:
                 df_iss_work = df_issues_all.copy()
@@ -1727,11 +1727,6 @@ if authenticate():
                     lambda r: str(r.get("Category", "")).strip() or mat_cat_map.get(r["Material_ID"], "Uncategorized"),
                     axis=1
                 )
-                if "Employee" not in df_iss_work.columns:
-                    df_iss_work["Employee"] = ""
-                df_iss_work["Employee"] = df_iss_work["Employee"].fillna("").astype(str).str.strip()
-                df_iss_work["Employee_Display"] = df_iss_work["Employee"].apply(lambda e: e if e else "Unassigned")
-
                 df_iss_work["Destination"] = df_iss_work.apply(
                     lambda r: f"Batch {str(r.get('Batch_ID', '')).strip().upper()}"
                     if pd.notna(r.get("Batch_ID")) and str(r.get("Batch_ID", "")).strip() != ""
@@ -1749,22 +1744,18 @@ if authenticate():
                 if use_date_win:
                     df_iss_work = df_iss_work[(df_iss_work["Date"] >= start_date) & (df_iss_work["Date"] <= end_date)].copy()
 
-                f1, f2, f3, f4 = st.columns(4)
+                f1, f2, f3 = st.columns(3)
                 mat_filter_opts = ["All Materials"] + sorted(df_iss_work["Material_Name"].dropna().unique().tolist())
-                emp_filter_opts = ["All Employees"] + sorted(df_iss_work["Employee_Display"].dropna().unique().tolist())
                 cat_filter_opts = ["All Categories"] + sorted(df_iss_work["Category"].dropna().unique().tolist())
                 dest_filter_opts = ["All Destinations", "Batch Production", "Workshop Overhead"]
 
                 sel_mat_f = f1.selectbox("Filter by Material:", mat_filter_opts, key="iss_f_mat")
-                sel_emp_f = f2.selectbox("Filter by Employee:", emp_filter_opts, key="iss_f_emp")
-                sel_cat_f = f3.selectbox("Filter by Category:", cat_filter_opts, key="iss_f_cat")
-                sel_dest_f = f4.selectbox("Filter by Destination:", dest_filter_opts, key="iss_f_dest")
+                sel_cat_f = f2.selectbox("Filter by Category:", cat_filter_opts, key="iss_f_cat")
+                sel_dest_f = f3.selectbox("Filter by Destination:", dest_filter_opts, key="iss_f_dest")
 
                 df_iss_view = df_iss_work.copy()
                 if sel_mat_f != "All Materials":
                     df_iss_view = df_iss_view[df_iss_view["Material_Name"] == sel_mat_f]
-                if sel_emp_f != "All Employees":
-                    df_iss_view = df_iss_view[df_iss_view["Employee_Display"] == sel_emp_f]
                 if sel_cat_f != "All Categories":
                     df_iss_view = df_iss_view[df_iss_view["Category"] == sel_cat_f]
                 if sel_dest_f != "All Destinations":
@@ -1788,16 +1779,16 @@ if authenticate():
                         lambda c: safe_div(float(c) * 100.0, tot_iss_cost, 0.0)
                     )
 
-                    render_kpi_grid([
-                        ("Individual Issues", f"{tot_iss_events:,}", "Records", False),
-                        ("Total Qty Issued", f"{tot_iss_qty:,.0f}", "Units", False),
-                        ("Total FIFO Cost", f"ETB {tot_iss_cost:,.2f}", "Direct + OH", True),
-                        ("Batch vs. Workshop", f"{safe_div(batch_iss_cost*100, tot_iss_cost, 0):.0f}% / {safe_div(ws_iss_cost*100, tot_iss_cost, 0):.0f}%", "Cost Share", False),
-                    ], cols=4)
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Individual Issues", f"{tot_iss_events:,}")
+                    m2.metric("Total Qty Issued", f"{tot_iss_qty:,.0f}")
+                    m3.metric("Total FIFO Cost", f"ETB {tot_iss_cost:,.2f}")
+                    m4.metric("Batch vs. Workshop", f"{safe_div(batch_iss_cost*100, tot_iss_cost, 0):.0f}% / {safe_div(ws_iss_cost*100, tot_iss_cost, 0):.0f}%")
 
+                    # --- 1. ONE-BY-ONE ISSUE INSPECTOR ---
                     st.markdown("#### 🔎 One-by-One Issue Inspector")
                     issue_labels = [
-                        f"#{int(r['Issue_Seq'])} | {r['Date (EC)']} | {r['Material_Name']} | {r['Employee_Display']} | {float(r['Qty']):,.0f} units | {r['Destination']} | ETB {float(r['Cost']):,.2f}"
+                        f"#{int(r['Issue_Seq'])} | {r['Date (EC)']} | {r['Material_Name']} | {float(r['Qty']):,.0f} units | {r['Destination']} | ETB {float(r['Cost']):,.2f}"
                         for _, r in df_iss_view.iterrows()
                     ]
                     picked_idx = st.selectbox(
@@ -1814,7 +1805,6 @@ if authenticate():
                     <div class="info-box">
                         <b>Issue #{int(picked_row['Issue_Seq'])} — {picked_row['Material_Name']}</b> ({picked_row['Material_ID']}) &bull; <i>{picked_row['Category']}</i><br>
                         <b>Date (EC):</b> {picked_row['Date (EC)']} &nbsp;|&nbsp;
-                        <b>Employee:</b> {picked_row['Employee_Display']} &nbsp;|&nbsp;
                         <b>Destination:</b> {picked_row['Destination']}<br>
                         <b>Issued Qty:</b> {float(picked_row['Qty']):,.0f} ({mat_share_this_issue:.1f}% of this material's total issued qty) &nbsp;|&nbsp;
                         <b>FIFO Cost:</b> ETB {float(picked_row['Cost']):,.2f} (Avg ETB {float(picked_row['Unit_FIFO_Cost']):,.2f}/unit) &nbsp;|&nbsp;
@@ -1822,13 +1812,14 @@ if authenticate():
                     </div>
                     """, unsafe_allow_html=True)
 
+                    # --- 2. FULL ONE-BY-ONE ISSUE BREAKDOWN TABLE ---
                     st.markdown("#### 📜 Complete One-by-One Material Issues Breakdown")
                     st.dataframe(
                         df_iss_view[[
                             "Issue_Seq", "Date (EC)", "Material_ID", "Material_Name",
-                            "Employee_Display", "Category", "Destination", "Qty",
-                            "Unit_FIFO_Cost", "Cost", "Cost_Share_%"
-                        ]].rename(columns={"Employee_Display": "Employee"}).style.format({
+                            "Category", "Destination", "Qty", "Unit_FIFO_Cost",
+                            "Cost", "Cost_Share_%"
+                        ]].style.format({
                             "Issue_Seq": "#{:d}",
                             "Qty": "{:,.0f}",
                             "Unit_FIFO_Cost": "ETB {:,.2f}",
@@ -1839,6 +1830,7 @@ if authenticate():
                         hide_index=True
                     )
 
+                    # --- 3. MATERIAL ISSUES ANALYSIS ---
                     st.divider()
                     st.markdown("#### 📊 Material Issues Analysis")
 
@@ -1912,29 +1904,6 @@ if authenticate():
                         }),
                         use_container_width=True,
                         hide_index=True
-                    )
-
-                    active_filters_desc = f"{sel_mat_f} | {sel_emp_f} | {sel_cat_f} | {sel_dest_f}"
-                    if use_date_win:
-                        active_filters_desc += f" ({filter_badge})"
-
-                    df_pdf_iss = df_iss_view.copy()
-                    df_pdf_iss["Employee"] = df_pdf_iss["Employee_Display"]
-                    issues_pdf_bytes = generate_material_issues_pdf(
-                        filter_summary=active_filters_desc,
-                        total_events=tot_iss_events,
-                        total_qty=tot_iss_qty,
-                        total_cost=tot_iss_cost,
-                        by_mat_df=df_by_mat,
-                        issues_df=df_pdf_iss
-                    )
-                    st.download_button(
-                        "📥 Download Material Issues Breakdown & Analysis (PDF)",
-                        data=issues_pdf_bytes,
-                        file_name="bed_solution_Material_Issues_Report.pdf",
-                        mime="application/pdf",
-                        type="primary",
-                        key="dl_mat_issues_pdf"
                     )
             else:
                 st.info("No material issue records found in Material_Issues.")
