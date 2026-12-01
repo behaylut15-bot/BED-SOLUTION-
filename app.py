@@ -1940,7 +1940,6 @@ if authenticate():
                 st.info("No material issue records found in Material_Issues.")
 
     # --- TAB: SALES & COGS ---
-    # --- TAB: SALES & COGS ---
     if "sales" in tab_map:
         with tab_map["sales"]:
             if not df_sales_filt.empty:
