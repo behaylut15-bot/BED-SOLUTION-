@@ -13,6 +13,8 @@ import os
 import urllib.request
 from collections import defaultdict
 
+LOGO_REMOVE_BG = True   # True = auto-remove a solid logo background (cleaner on dark UI). False = show logo exactly as the file.
+
 # --- LOGO SUPPORT: put logo.png (or logo.jpg / logo.jpeg) in the same folder as this app ---
 def find_logo_path():
     here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
@@ -36,6 +38,71 @@ def _logo_size_mm(path, max_h=14.0, max_w=36.0):
         return ww, hh
     except Exception:
         return max_h, max_h
+
+_LOGO_MEMO = {}
+
+def get_clean_logo_path():
+    """
+    Returns a transparent-background copy of the logo (PNG) so it sits cleanly on dark/navy surfaces
+    instead of showing as a coloured square. Works when the logo has a solid-colour background.
+    Falls back to the original file if anything looks unsafe. Set LOGO_REMOVE_BG = False to disable.
+    """
+    if "clean" in _LOGO_MEMO:
+        return _LOGO_MEMO["clean"]
+    result = None
+    src = find_logo_path()
+    if src and LOGO_REMOVE_BG:
+        try:
+            import tempfile
+            import numpy as np
+            from PIL import Image
+            im = Image.open(src).convert("RGBA")
+            arr = np.array(im).astype(float)
+            h, w = arr.shape[:2]
+            if arr[..., 3].min() < 250:                     # already transparent -> keep as is
+                clean = im
+            else:
+                k = max(3, min(h, w) // 40)
+                corners = np.concatenate([arr[:k, :k, :3].reshape(-1, 3), arr[:k, -k:, :3].reshape(-1, 3),
+                                          arr[-k:, :k, :3].reshape(-1, 3), arr[-k:, -k:, :3].reshape(-1, 3)])
+                if corners.std(axis=0).max() > 18:          # background not a flat colour -> do not touch
+                    clean = None
+                else:
+                    bg = np.median(corners, axis=0)
+                    dist = np.sqrt(((arr[..., :3] - bg) ** 2).sum(axis=2))
+                    alpha = np.clip((dist - 28.0) / (85.0 - 28.0), 0.0, 1.0)
+                    a = alpha[..., None]
+                    rgb = np.where(a > 0.03, bg + (arr[..., :3] - bg) / np.maximum(a, 0.03), arr[..., :3])
+                    arr[..., :3] = np.clip(rgb, 0, 255)
+                    arr[..., 3] = alpha * 255
+                    clean = Image.fromarray(arr.astype("uint8"), "RGBA")
+            if clean is not None:
+                bbox = clean.getchannel("A").point(lambda v: 255 if v > 20 else 0).getbbox()
+                if bbox:
+                    pad = int(0.05 * max(clean.size))
+                    box = (max(bbox[0] - pad, 0), max(bbox[1] - pad, 0),
+                           min(bbox[2] + pad, clean.size[0]), min(bbox[3] + pad, clean.size[1]))
+                    clean = clean.crop(box)
+                out = os.path.join(tempfile.gettempdir(), "bed_solution_logo_clean.png")
+                clean.save(out, "PNG")
+                result = out
+        except Exception:
+            result = None
+    _LOGO_MEMO["clean"] = result
+    return result
+
+def logo_html(width_px=150):
+    """Logo as an inline <img> (clean version preferred) for the sidebar / login card."""
+    path = get_clean_logo_path() or find_logo_path()
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode()
+        mime = "image/png" if path.lower().endswith(".png") else "image/jpeg"
+        return f'<img src="data:{mime};base64,{b64}" style="max-width:{width_px}px;" alt="logo"/>'
+    except Exception:
+        return ""
 
 def _page_icon():
     lp = find_logo_path()
@@ -282,6 +349,87 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
+# --- PROFESSIONAL ERP THEME (loaded after the base CSS, so it overrides it) ---
+st.markdown("""
+    <style>
+    /* ---- app chrome: look like a product, not a Streamlit demo ---- */
+    #MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"], .stDeployButton { display: none !important; }
+    header[data-testid="stHeader"] { background: transparent !important; }
+    .block-container { padding-top: 1.4rem !important; padding-bottom: 3rem !important; max-width: 1600px; }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-thumb { background: rgba(148,163,184,.28); border-radius: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+
+    /* ---- sidebar ---- */
+    section[data-testid="stSidebar"] { background: #0B101B !important; border-right: 1px solid rgba(255,255,255,.07); }
+    section[data-testid="stSidebar"] .block-container, section[data-testid="stSidebar"] > div:first-child { padding-top: .6rem; }
+    .brand-card {
+        text-align: center; padding: 18px 14px 14px; margin: 0 0 14px; border-radius: 14px;
+        background: linear-gradient(180deg, rgba(31,56,100,.38) 0%, rgba(13,18,29,.7) 100%);
+        border: 1px solid rgba(212,175,55,.24);
+    }
+    .brand-card img { width: 72%; height: auto; display: block; margin: 0 auto 4px; }
+    .brand-line { height: 1px; margin: 10px 0 8px; background: linear-gradient(90deg, transparent, rgba(212,175,55,.55), transparent); }
+    .brand-sub { font-size: 10px; letter-spacing: 2.4px; text-transform: uppercase; color: #D4AF37; font-weight: 700; }
+    .login-brand { margin-bottom: 18px; }
+    .user-badge { padding: 11px 12px !important; border-radius: 10px !important; font-size: 13px; }
+    section[data-testid="stSidebar"] h3 { font-size: 13px !important; letter-spacing: 1.2px; text-transform: uppercase; color: #8FA0BD; }
+
+    /* ---- top bar (replaces the oversized banner) ---- */
+    .erp-topbar {
+        display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
+        padding: 16px 22px; margin-bottom: 16px; border-radius: 12px;
+        background: linear-gradient(120deg, #101828 0%, #16254A 100%);
+        border: 1px solid rgba(255,255,255,.07); border-left: 4px solid #D4AF37;
+        box-shadow: 0 4px 18px rgba(0,0,0,.3);
+    }
+    .erp-crumb { font-size: 11px; letter-spacing: 1.8px; text-transform: uppercase; color: #8FA0BD; font-weight: 600; }
+    .erp-title { font-family: 'Plus Jakarta Sans','Inter',sans-serif; font-size: clamp(20px, 2.3vw, 28px); font-weight: 800; color: #F8FAFC; margin-top: 3px; letter-spacing: -.01em; }
+    .erp-chips { display: flex; gap: 8px; flex-wrap: wrap; }
+    .erp-chip { font-size: 12px; font-weight: 600; padding: 5px 12px; border-radius: 999px; color: #C9D4E8;
+                background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1); white-space: nowrap; }
+    .erp-chip.live i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #22C55E; margin-right: 7px;
+                       box-shadow: 0 0 0 3px rgba(34,197,94,.2); }
+
+    /* ---- module bar (tabs) ---- */
+    div[data-baseweb="tab-list"] {
+        background: #0F1624 !important; padding: 5px 6px 0 !important; gap: 2px !important;
+        border: 1px solid rgba(255,255,255,.07) !important; border-bottom: none !important; border-radius: 10px 10px 0 0 !important;
+        flex-wrap: wrap !important; overflow: visible !important; margin-bottom: 0 !important;
+    }
+    .stTabs [data-baseweb="tab"] {
+        background: transparent !important; color: #93A3BF !important; font-size: 13px !important; font-weight: 600 !important;
+        padding: 10px 14px !important; border-radius: 8px 8px 0 0 !important; border-bottom: 2px solid transparent !important;
+    }
+    .stTabs [data-baseweb="tab"]:hover { background: rgba(255,255,255,.05) !important; color: #FFFFFF !important; }
+    .stTabs [aria-selected="true"] {
+        background: rgba(31,56,100,.6) !important; color: #F5D77F !important; box-shadow: none !important; border-bottom: 2px solid #D4AF37 !important;
+    }
+    div[data-baseweb="tab-highlight"] { background-color: #D4AF37 !important; height: 2px !important; }
+    div[data-baseweb="tab-border"] { background-color: rgba(255,255,255,.08) !important; }
+    div[data-baseweb="tab-panel"] { padding-top: 18px !important; }
+
+    /* ---- KPI cards: never truncate the numbers ---- */
+    .stMetric { min-height: 112px; padding: 16px 18px !important; border-radius: 12px !important; box-shadow: 0 2px 10px rgba(0,0,0,.28) !important; }
+    .stMetric:hover { transform: none !important; }
+    .stMetric [data-testid="stMetricValue"] { font-size: clamp(17px, 1.5vw, 24px) !important; line-height: 1.25 !important; }
+    .stMetric [data-testid="stMetricValue"] > div { overflow: visible !important; text-overflow: clip !important; white-space: normal !important; word-break: break-word; }
+    [data-testid="stMetricDelta"] { font-size: 12px !important; }
+
+    /* ---- headings, buttons, inputs ---- */
+    [data-testid="stMain"] h3, section.main h3 { font-size: 1.12rem !important; font-weight: 700 !important; border-left: 3px solid #D4AF37; padding-left: 10px; margin-top: .6rem; }
+    [data-testid="stMain"] h4, section.main h4 { font-size: 1rem !important; font-weight: 700 !important; color: #E2E8F0; }
+    .stButton > button, .stDownloadButton > button { border-radius: 9px !important; font-weight: 600 !important; border: 1px solid rgba(255,255,255,.14) !important; }
+    .stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {
+        background: linear-gradient(135deg, #D4AF37 0%, #B8962E 100%) !important; color: #101828 !important; border: none !important; font-weight: 700 !important;
+    }
+    .stButton > button[kind="primary"]:hover, .stDownloadButton > button[kind="primary"]:hover { filter: brightness(1.08); }
+    div[data-baseweb="select"] > div, .stTextInput input, .stNumberInput input, .stDateInput input { border-radius: 9px !important; }
+    div[data-testid="stDataFrame"] { box-shadow: 0 2px 10px rgba(0,0,0,.22); }
+    hr { border-color: rgba(255,255,255,.07) !important; }
+    </style>
+""", unsafe_allow_html=True)
+
 # --- HELPERS ---
 def _resolve_sheet_url():
     for key in ("bed_solution_url", "BED_SOLUTION_URL", "bed solution_url", "BED_SOLUTION_url", "sheet_url", "liq_url"):
@@ -512,12 +660,14 @@ def _draw_report_header(pdf, f_name, title, subtitle):
     pdf.rect(0, 22, pdf.w, 1.5, "F")
 
     text_x = 10
-    logo_path = find_logo_path()
+    clean_logo = get_clean_logo_path()
+    logo_path = clean_logo or find_logo_path()
     if logo_path:
         try:
-            lw, lh = _logo_size_mm(logo_path)
-            pdf.set_fill_color(255, 255, 255)
-            pdf.rect(8, 2, lw + 4, 18, "F")                      # white badge so any logo colour is visible
+            lw, lh = _logo_size_mm(logo_path, max_h=15.0, max_w=40.0)
+            if not clean_logo:                                    # original file: put it on a white badge
+                pdf.set_fill_color(255, 255, 255)
+                pdf.rect(8, 2, lw + 4, 18, "F")
             pdf.image(logo_path, x=10, y=2 + (18 - lh) / 2, w=lw, h=lh)
             text_x = 10 + lw + 6
         except Exception:
@@ -1268,9 +1418,9 @@ def authenticate():
         return True
 
     st.markdown('<div class="login-shell">', unsafe_allow_html=True)
-    _lp = find_logo_path()
-    if _lp:
-        st.image(_lp, width=120)
+    _lh = logo_html(170)
+    if _lh:
+        st.markdown(f'<div class="brand-card login-brand">{_lh}<div class="brand-sub">ERP Intelligence Suite</div></div>', unsafe_allow_html=True)
     st.markdown('<div class="exec-kicker">bed solution OPERATIONS</div>', unsafe_allow_html=True)
     st.markdown("### 🔒 Workspace Sign In")
     st.caption("Select your assigned workspace profile to continue.")
@@ -1356,9 +1506,9 @@ if authenticate():
             return pd.NaT
 
     with st.sidebar:
-        _lp_side = find_logo_path()
-        if _lp_side:
-            st.image(_lp_side, use_container_width=True)
+        _lh_side = logo_html(150)
+        if _lh_side:
+            st.markdown(f'<div class="brand-card">{_lh_side}<div class="brand-line"></div><div class="brand-sub">ERP Intelligence Suite</div></div>', unsafe_allow_html=True)
         st.markdown(
             f'<div class="user-badge">👤 {user_name}<br><span style="font-size:11px; letter-spacing:1.4px; opacity:0.85;">{role.upper()}</span></div>',
             unsafe_allow_html=True
@@ -1419,10 +1569,15 @@ if authenticate():
 
     # --- EXECUTIVE HEADER BANNER ---
     st.markdown(f"""
-        <div class="exec-banner">
-            <div class="exec-kicker">bed MANUFACTURING &amp; INVENTORY INTELLIGENCE &bull; {filter_badge.upper()}</div>
-            <p class="golden-title">bed solution</p>
-            <p class="sub-title">Executive Operations &amp; Financial Command</p>
+        <div class="erp-topbar">
+            <div>
+                <div class="erp-crumb">bed solution &nbsp;/&nbsp; Executive Command</div>
+                <div class="erp-title">Executive Operations &amp; Financial Command</div>
+            </div>
+            <div class="erp-chips">
+                <span class="erp-chip">&#128197; {filter_badge}</span>
+                <span class="erp-chip live"><i></i>Live ledger</span>
+            </div>
         </div>
     """, unsafe_allow_html=True)
 
