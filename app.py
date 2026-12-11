@@ -13,9 +13,43 @@ import os
 import urllib.request
 from collections import defaultdict
 
+# --- LOGO SUPPORT: put logo.png (or logo.jpg / logo.jpeg) in the same folder as this app ---
+def find_logo_path():
+    here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+    for folder in (here, os.getcwd()):
+        for fname in ("logo.png", "logo.jpg", "logo.jpeg", "Logo.png", "Logo.jpg", "Logo.jpeg", "LOGO.png", "LOGO.jpg"):
+            fp = os.path.join(folder, fname)
+            if os.path.exists(fp):
+                return fp
+    return None
+
+def _logo_size_mm(path, max_h=14.0, max_w=36.0):
+    """Keep the logo's true proportions inside the header badge."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            w, h = im.size
+        ratio = w / h if h else 1.0
+        hh, ww = max_h, max_h * ratio
+        if ww > max_w:
+            ww, hh = max_w, max_w / ratio
+        return ww, hh
+    except Exception:
+        return max_h, max_h
+
+def _page_icon():
+    lp = find_logo_path()
+    if lp:
+        try:
+            from PIL import Image
+            return Image.open(lp)
+        except Exception:
+            pass
+    return "🛋️"
+
 st.set_page_config(
     page_title="bed solution | Executive Command",
-    page_icon="🛋️",
+    page_icon=_page_icon(),
     layout="wide",
     initial_sidebar_state="expanded"
 )
@@ -478,10 +512,14 @@ def _draw_report_header(pdf, f_name, title, subtitle):
     pdf.rect(0, 22, pdf.w, 1.5, "F")
 
     text_x = 10
-    if os.path.exists("logo.jpg"):
+    logo_path = find_logo_path()
+    if logo_path:
         try:
-            pdf.image("logo.jpg", x=10, y=4, w=14, h=14)
-            text_x = 28
+            lw, lh = _logo_size_mm(logo_path)
+            pdf.set_fill_color(255, 255, 255)
+            pdf.rect(8, 2, lw + 4, 18, "F")                      # white badge so any logo colour is visible
+            pdf.image(logo_path, x=10, y=2 + (18 - lh) / 2, w=lw, h=lh)
+            text_x = 10 + lw + 6
         except Exception:
             text_x = 10
 
@@ -572,57 +610,220 @@ def _draw_total_box(pdf, f_name, label, amount):
     pdf.cell(box_w - 11, 6, f"ETB {amount:,.2f}", ln=True, align="R")
 
 # --- PDF GENERATORS ---
-def generate_stock_audit_pdf(month_label, op_qty, op_val, in_qty, in_val, out_qty, out_val, clo_qty, clo_val, per_mat_df, sig_stock_keeper, sig_manager):
+def _gsum_by_material(df, value_fn):
+    """Sum a per-row value series grouped by Material_ID. Safe on empty frames."""
+    if df is None or df.empty or "Material_ID" not in df.columns:
+        return {}
+    return value_fn(df).groupby(df["Material_ID"]).sum().to_dict()
+
+def compute_stock_audit(df_mat, df_op_stock, pre_pur, cur_pur, pre_iss, cur_iss, mat_cat_map):
+    """
+    Cash-value stock reconciliation per material, with category.
+    Opening (ETB) = opening-stock value + purchases before month - issue cost before month
+    Closing (ETB) = Opening + In - Out   (always foots)
+    Any entry without a valid Material_ID is shown as one extra line so totals match the books.
+    """
+    qty = lambda d: d["Qty"].astype(float)
+    val = lambda d: d["Qty"].astype(float) * d["Unit_Cost"].astype(float)
+    cost = lambda d: d["Cost"].astype(float)
+
+    op_q, op_v = _gsum_by_material(df_op_stock, qty), _gsum_by_material(df_op_stock, val)
+    pp_q, pp_v = _gsum_by_material(pre_pur, qty), _gsum_by_material(pre_pur, val)
+    pi_q, pi_v = _gsum_by_material(pre_iss, qty), _gsum_by_material(pre_iss, cost)
+    cp_q, cp_v = _gsum_by_material(cur_pur, qty), _gsum_by_material(cur_pur, val)
+    ci_q, ci_v = _gsum_by_material(cur_iss, qty), _gsum_by_material(cur_iss, cost)
+
+    names = {}
+    if df_mat is not None and not df_mat.empty and "Material_Name" in df_mat.columns:
+        names = dict(zip(df_mat["Material_ID"], df_mat["Material_Name"]))
+    ids = set(names) | set(op_q) | set(pp_q) | set(pi_q) | set(cp_q) | set(ci_q)
+    ids = {i for i in ids if str(i).strip() and str(i).lower() not in ("nan", "none")}
+
+    rows = []
+    for m in ids:
+        o_q = op_q.get(m, 0.0) + pp_q.get(m, 0.0) - pi_q.get(m, 0.0)
+        o_v = op_v.get(m, 0.0) + pp_v.get(m, 0.0) - pi_v.get(m, 0.0)
+        i_q, i_v = cp_q.get(m, 0.0), cp_v.get(m, 0.0)
+        u_q, u_v = ci_q.get(m, 0.0), ci_v.get(m, 0.0)
+        if max(abs(o_q), abs(i_q), abs(u_q), abs(o_v), abs(i_v), abs(u_v)) < 1e-9:
+            continue
+        rows.append({
+            "Category": mat_cat_map.get(m, "Uncategorized") or "Uncategorized",
+            "Material_ID": m, "Material_Name": str(names.get(m, m)),
+            "Open_Qty": o_q, "Open_Val": o_v, "In_Qty": i_q, "In_Val": i_v,
+            "Out_Qty": u_q, "Out_Val": u_v,
+            "Close_Qty": o_q + i_q - u_q, "Close_Val": o_v + i_v - u_v,
+        })
+
+    # book totals (same formulas the app has always used) -> catch entries without a Material_ID
+    book_open = ((df_op_stock["Qty"] * df_op_stock["Unit_Cost"]).sum() if df_op_stock is not None and not df_op_stock.empty else 0.0) \
+        + (val(pre_pur).sum() if pre_pur is not None and not pre_pur.empty else 0.0) \
+        - (cost(pre_iss).sum() if pre_iss is not None and not pre_iss.empty else 0.0)
+    book_in = val(cur_pur).sum() if cur_pur is not None and not cur_pur.empty else 0.0
+    book_out = cost(cur_iss).sum() if cur_iss is not None and not cur_iss.empty else 0.0
+    df = pd.DataFrame(rows)
+    sums = {k: (df[k].sum() if not df.empty else 0.0) for k in ("Open_Val", "In_Val", "Out_Val")}
+    r_o, r_i, r_u = book_open - sums["Open_Val"], book_in - sums["In_Val"], book_out - sums["Out_Val"]
+    if max(abs(r_o), abs(r_i), abs(r_u)) > 0.5:
+        rows.append({"Category": "Uncategorized", "Material_ID": "-", "Material_Name": "Entries without a valid Material ID",
+                     "Open_Qty": 0.0, "Open_Val": r_o, "In_Qty": 0.0, "In_Val": r_i, "Out_Qty": 0.0, "Out_Val": r_u,
+                     "Close_Qty": 0.0, "Close_Val": r_o + r_i - r_u})
+        df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df["_u"] = (df["Category"].str.lower() == "uncategorized").astype(int)
+    df = df.sort_values(["_u", "Category", "Material_Name"]).drop(columns="_u").reset_index(drop=True)
+    return df
+
+def summarize_by_category(per_mat_df):
+    if per_mat_df is None or per_mat_df.empty:
+        return pd.DataFrame(columns=["Category", "Items", "Open_Val", "In_Val", "Out_Val", "Close_Val"])
+    g = per_mat_df.groupby("Category", sort=False).agg(
+        Items=("Material_Name", "count"), Open_Val=("Open_Val", "sum"), In_Val=("In_Val", "sum"),
+        Out_Val=("Out_Val", "sum"), Close_Val=("Close_Val", "sum")).reset_index()
+    return g
+
+def generate_stock_audit_pdf(month_label, per_mat_df, sig_stock_keeper, sig_manager):
+    """Cash-value (ETB) stock audit: opening / in / out / closing by category, items listed under each category."""
     pdf = _init_pdf(font_ready)
     f_name = pdf.font_name
     pdf.add_page()
-    _draw_report_header(pdf, f_name, "Stock Audit & Reconciliation", f"Month: {month_label}")
+    _draw_report_header(pdf, f_name, "Stock Audit & Reconciliation (Cash Value)", f"Month: {month_label}   |   All amounts in ETB")
 
-    NAVY, GOLD = (31, 56, 100), (212, 175, 55)
-    LIGHT_GRAY, DARK = (245, 247, 250), (50, 50, 50)
+    NAVY, GOLD, WHITE = (31, 56, 100), (212, 175, 55), (255, 255, 255)
+    LIGHT, DARK = (245, 247, 250), (50, 50, 50)
+    BAND, SUBT = (252, 243, 214), (221, 229, 243)
 
-    info_y = pdf.get_y()
-    pdf.set_fill_color(*LIGHT_GRAY); pdf.set_draw_color(*GOLD); pdf.set_line_width(0.4)
-    pdf.rect(10, info_y, pdf.w - 20, 26, "DF")
-    pdf.set_fill_color(*GOLD); pdf.rect(10, info_y, 3, 26, "F")
+    cat_df = summarize_by_category(per_mat_df)
+    t_open, t_in = float(cat_df["Open_Val"].sum()), float(cat_df["In_Val"].sum())
+    t_out, t_close = float(cat_df["Out_Val"].sum()), float(cat_df["Close_Val"].sum())
 
-    pdf.set_xy(18, info_y + 4); pdf.set_font(f_name, "B", 9); pdf.set_text_color(*NAVY)
-    pdf.cell(0, 6, "FINANCIAL SUMMARY", align="L")
-    pdf.set_draw_color(*GOLD); pdf.line(18, info_y + 12, pdf.w - 14, info_y + 12)
+    def money(v):
+        return f"{v:,.2f}"
 
-    pdf.set_font(f_name, "", 8); pdf.set_text_color(*DARK)
-    pdf.set_xy(20, info_y + 14); pdf.cell(80, 5, f"Opening: {op_qty:,.0f} units / ETB {op_val:,.2f}")
-    pdf.set_xy(20, info_y + 20); pdf.cell(80, 5, f"In (+): {in_qty:,.0f} units / ETB {in_val:,.2f}")
-    pdf.set_xy(110, info_y + 14); pdf.cell(80, 5, f"Out (-): {out_qty:,.0f} units / ETB {out_val:,.2f}")
-    pdf.set_xy(110, info_y + 20); pdf.cell(80, 5, f"Closing: {clo_qty:,.0f} units / ETB {clo_val:,.2f}")
+    def fit(text, w):
+        t = str(text).strip().replace("\n", " ").replace("\r", "")
+        if t.lower() in ("nan", "none"):
+            t = ""
+        while pdf.get_string_width(t) > (w - 1.2) and len(t) > 1:
+            t = t[:-1]
+        return t
 
-    pdf.set_y(info_y + 30); _draw_total_box(pdf, f_name, "Closing Stock Value", clo_val); pdf.ln(8)
+    limit = pdf.h - pdf.b_margin - 5
 
+    def head_row(headers, widths, fs=6.5):
+        pdf.set_fill_color(*NAVY); pdf.set_text_color(*WHITE); pdf.set_font(f_name, "B", fs); pdf.set_x(10)
+        for h, w in zip(headers, widths):
+            pdf.cell(w, 6.5, h, align="C", fill=True)
+        pdf.ln()
+
+    def data_row(cells, widths, fill, bold=False, fs=6.2, color=DARK, aligns=None, boxed_last=False):
+        pdf.set_fill_color(*fill); pdf.set_text_color(*color); pdf.set_font(f_name, "B" if bold else "", fs); pdf.set_x(10)
+        for i, (c, w) in enumerate(zip(cells, widths)):
+            al = (aligns[i] if aligns else ("L" if i == 0 else "R"))
+            if boxed_last and i == len(cells) - 1:
+                pdf.set_draw_color(150, 150, 150); pdf.set_line_width(0.15)
+                pdf.cell(w, 5, "", border=1, fill=False)
+            else:
+                pdf.cell(w, 5, fit(c, w), align=al, fill=True)
+        pdf.ln()
+
+    # ---------------- financial summary (cash) ----------------
+    y0 = pdf.get_y()
+    pdf.set_fill_color(*LIGHT); pdf.set_draw_color(*GOLD); pdf.set_line_width(0.4)
+    pdf.rect(10, y0, pdf.w - 20, 28, "DF"); pdf.set_fill_color(*GOLD); pdf.rect(10, y0, 3, 28, "F")
+    pdf.set_xy(18, y0 + 3); pdf.set_font(f_name, "B", 9); pdf.set_text_color(*NAVY); pdf.cell(0, 6, "CASH VALUE SUMMARY (ALL CATEGORIES)", align="L")
+    pdf.set_draw_color(*GOLD); pdf.line(18, y0 + 10, pdf.w - 14, y0 + 10)
+    pdf.set_font(f_name, "", 8.5); pdf.set_text_color(*DARK)
+    pdf.set_xy(20, y0 + 12); pdf.cell(85, 5, f"Opening Balance:   ETB {money(t_open)}")
+    pdf.set_xy(110, y0 + 12); pdf.cell(85, 5, f"Stock In (+):   ETB {money(t_in)}")
+    pdf.set_xy(20, y0 + 18); pdf.cell(85, 5, f"Stock Out (-):   ETB {money(t_out)}")
+    pdf.set_xy(110, y0 + 18); pdf.cell(85, 5, f"Closing Balance:   ETB {money(t_close)}")
+    pdf.set_xy(20, y0 + 23.2); pdf.set_font(f_name, "", 6.5); pdf.set_text_color(110, 110, 110)
+    pdf.cell(0, 4, "Check: Opening + In - Out = Closing")
+    pdf.set_y(y0 + 31)
+    _draw_total_box(pdf, f_name, "Closing Stock Value", t_close)
+    pdf.ln(6)
+
+    # ---------------- summary by category ----------------
     pdf.set_font(f_name, "B", 10); pdf.set_text_color(*NAVY)
-    pdf.cell(0, 8, "Per-Material Breakdown (For Physical Count)", ln=True)
+    pdf.cell(0, 7, "Summary by Category (ETB)", ln=True)
+    cw = [48, 12, 30, 30, 30, 30, 10]
+    ch = ["Category", "Items", "Opening", "In (+)", "Out (-)", "Closing", "%"]
+    head_row(ch, cw)
+    for i, r in enumerate(cat_df.itertuples()):
+        if pdf.get_y() + 5 > limit:
+            pdf.add_page(); head_row(ch, cw)
+        share = (r.Close_Val / t_close * 100) if t_close else 0.0
+        data_row([r.Category, f"{int(r.Items)}", money(r.Open_Val), money(r.In_Val), money(r.Out_Val), money(r.Close_Val), f"{share:.0f}"],
+                 cw, LIGHT if i % 2 == 0 else WHITE, aligns=["L", "C", "R", "R", "R", "R", "R"])
+    data_row(["TOTAL", f"{int(cat_df['Items'].sum()) if not cat_df.empty else 0}", money(t_open), money(t_in), money(t_out), money(t_close), "100"],
+             cw, NAVY, bold=True, color=WHITE, aligns=["L", "C", "R", "R", "R", "R", "R"])
 
-    headers = ["Material Name", "Opening Qty", "In Qty", "Out Qty", "Closing Qty", "Closing Value (ETB)"]
-    rows = []
-    if not per_mat_df.empty:
-        for _, r in per_mat_df.iterrows():
-            rows.append([
-                str(r["Material_Name"]), f"{r['Open_Qty']:,.0f}", f"{r['In_Qty']:,.0f}",
-                f"{r['Out_Qty']:,.0f}", f"{r['Close_Qty']:,.0f}", f"{r['Close_Val']:,.2f}"
-            ])
-    _draw_table(pdf, f_name, headers, rows, font_size=6)
+    # ---------------- closing value by category (bars) ----------------
+    pos = cat_df[cat_df["Close_Val"] > 0]
+    if not pos.empty and t_close > 0:
+        pdf.ln(7)
+        if pdf.get_y() + 10 + 6 * len(pos) > limit:
+            pdf.add_page()
+        pdf.set_font(f_name, "B", 10); pdf.set_text_color(*NAVY)
+        pdf.cell(0, 7, "Closing Value by Category", ln=True)
+        palette = [NAVY, GOLD, (88, 120, 170), (160, 130, 40), (120, 140, 180), (60, 90, 140)]
+        max_v = float(pos["Close_Val"].max())
+        for i, r in enumerate(pos.itertuples()):
+            y = pdf.get_y()
+            pdf.set_font(f_name, "", 6.5); pdf.set_text_color(*DARK)
+            pdf.set_xy(10, y); pdf.cell(48, 5, fit(r.Category, 48))
+            bw = max(1.0, 95.0 * r.Close_Val / max_v)
+            pdf.set_fill_color(*palette[i % len(palette)]); pdf.rect(60, y + 0.8, bw, 3.4, "F")
+            pdf.set_xy(60 + bw + 2, y)
+            pdf.cell(45, 5, f"{money(r.Close_Val)}  ({r.Close_Val / t_close * 100:.0f}%)")
+            pdf.set_y(y + 6)
 
-    pdf.ln(15); pdf.set_font(f_name, "", 9); sig_y = pdf.get_y()
+    # ---------------- detailed items by category ----------------
+    pdf.ln(7)
+    if pdf.get_y() > limit - 30:
+        pdf.add_page()
+    pdf.set_font(f_name, "B", 10); pdf.set_text_color(*NAVY)
+    pdf.cell(0, 7, "Stock Items by Category (Qty and ETB) - For Physical Count", ln=True)
+    dw = [37, 16, 17.5, 16, 17.5, 16, 17.5, 16, 17.5, 19]
+    dh = ["Material", "Open Qty", "Open ETB", "In Qty", "In ETB", "Out Qty", "Out ETB", "Close Qty", "Close ETB", "Counted"]
+    head_row(dh, dw, fs=6)
+
+    if per_mat_df is None or per_mat_df.empty:
+        pdf.set_font(f_name, "", 8); pdf.set_text_color(150, 150, 150)
+        pdf.cell(0, 10, "No stock movements for this period.", ln=True, align="C")
+    else:
+        for cat, grp in per_mat_df.groupby("Category", sort=False):
+            if pdf.get_y() + 6 + 10 > limit:
+                pdf.add_page(); head_row(dh, dw, fs=6)
+            pdf.set_fill_color(*BAND); pdf.set_text_color(*NAVY); pdf.set_font(f_name, "B", 7); pdf.set_x(10)
+            pdf.cell(sum(dw), 5.5, fit(f"  {cat}   ({len(grp)} items)", sum(dw)), fill=True, ln=True)
+            for i, r in enumerate(grp.itertuples()):
+                if pdf.get_y() + 5 > limit:
+                    pdf.add_page(); head_row(dh, dw, fs=6)
+                data_row([r.Material_Name, f"{r.Open_Qty:,.0f}", money(r.Open_Val), f"{r.In_Qty:,.0f}", money(r.In_Val),
+                          f"{r.Out_Qty:,.0f}", money(r.Out_Val), f"{r.Close_Qty:,.0f}", money(r.Close_Val), ""],
+                         dw, LIGHT if i % 2 == 0 else WHITE, fs=5.8, boxed_last=True)
+            if pdf.get_y() + 5 > limit:
+                pdf.add_page(); head_row(dh, dw, fs=6)
+            data_row([f"Subtotal - {cat}", "", money(grp["Open_Val"].sum()), "", money(grp["In_Val"].sum()), "",
+                      money(grp["Out_Val"].sum()), "", money(grp["Close_Val"].sum()), ""], dw, SUBT, bold=True, fs=5.8)
+        if pdf.get_y() + 6 > limit:
+            pdf.add_page(); head_row(dh, dw, fs=6)
+        data_row(["GRAND TOTAL", "", money(t_open), "", money(t_in), "", money(t_out), "", money(t_close), ""],
+                 dw, NAVY, bold=True, color=WHITE, fs=6.2)
+
+    # ---------------- signatures ----------------
+    pdf.ln(15); pdf.set_font(f_name, "", 9); pdf.set_text_color(*DARK); sig_y = pdf.get_y()
     if sig_y > pdf.h - 40:
         pdf.add_page(); sig_y = pdf.get_y() + 10
-
     pdf.set_xy(15, sig_y); pdf.cell(70, 5, "Prepared By (Stock Keeper):", align="L")
     pdf.set_xy(15, sig_y + 10); pdf.cell(70, 5, f"Name: {sig_stock_keeper}", align="L")
     pdf.set_xy(15, sig_y + 15); pdf.cell(70, 5, "Signature: _______________________", align="L")
-
     pdf.set_xy(115, sig_y); pdf.cell(70, 5, "Audited By (Manager):", align="L")
     pdf.set_xy(115, sig_y + 10); pdf.cell(70, 5, f"Name: {sig_manager}", align="L")
     pdf.set_xy(115, sig_y + 15); pdf.cell(70, 5, "Signature: _______________________", align="L")
-
     return bytes(pdf.output())
 
 def generate_supplier_audit_pdf(month_label, op_bal, credit_amt, pay_amt, clo_bal, sup_sum_df, details_df, sig_acc, sig_mgr):
@@ -1067,6 +1268,9 @@ def authenticate():
         return True
 
     st.markdown('<div class="login-shell">', unsafe_allow_html=True)
+    _lp = find_logo_path()
+    if _lp:
+        st.image(_lp, width=120)
     st.markdown('<div class="exec-kicker">bed solution OPERATIONS</div>', unsafe_allow_html=True)
     st.markdown("### 🔒 Workspace Sign In")
     st.caption("Select your assigned workspace profile to continue.")
@@ -1152,6 +1356,9 @@ if authenticate():
             return pd.NaT
 
     with st.sidebar:
+        _lp_side = find_logo_path()
+        if _lp_side:
+            st.image(_lp_side, use_container_width=True)
         st.markdown(
             f'<div class="user-badge">👤 {user_name}<br><span style="font-size:11px; letter-spacing:1.4px; opacity:0.85;">{role.upper()}</span></div>',
             unsafe_allow_html=True
@@ -2523,19 +2730,6 @@ if authenticate():
                 selected_month = st.selectbox("Select Month to Audit:", audit_month_opts, format_func=lambda x: x[2])
                 sel_y, sel_m, sel_label = selected_month
 
-                hist_layers = []
-                if not df_op_stock.empty:
-                    for _, r in df_op_stock.iterrows():
-                        hist_layers.append({"Date": r["Date"], "Material_ID": r["Material_ID"], "Qty": float(r["Qty"]), "Unit_Cost": float(r["Unit_Cost"])})
-                if not df_pur.empty:
-                    for _, r in df_pur.iterrows():
-                        hist_layers.append({"Date": r["Date"], "Material_ID": r["Material_ID"], "Qty": float(r["Qty"]), "Unit_Cost": float(r["Unit_Cost"])})
-
-                df_hist = pd.DataFrame(hist_layers).sort_values("Date") if hist_layers else pd.DataFrame(columns=["Date", "Material_ID", "Qty", "Unit_Cost"])
-                if not df_hist.empty:
-                    df_hist["Qty"] = df_hist["Qty"].astype(float)
-                    df_hist["Unit_Cost"] = df_hist["Unit_Cost"].astype(float)
-
                 start_of_month = get_greg_date(sel_y, sel_m, 1)
                 end_of_month = get_greg_date(sel_y + (1 if sel_m == 13 else 0), 1 if sel_m == 13 else sel_m + 1, 1) - datetime.timedelta(days=1)
 
@@ -2544,85 +2738,54 @@ if authenticate():
                 pre_iss = df_issues_all[df_issues_all["Date"] < start_of_month] if all_issues else pd.DataFrame()
                 cur_iss = df_issues_all[(df_issues_all["Date"] >= start_of_month) & (df_issues_all["Date"] <= end_of_month)] if all_issues else pd.DataFrame()
 
-                all_mats = df_mat["Material_ID"].dropna().unique().tolist() if not df_mat.empty else []
-                per_mat_data = []
-                tot_op, tot_in, tot_out, tot_clo = 0.0, 0.0, 0.0, 0.0
-
-                op_stock_val = (df_op_stock["Qty"] * df_op_stock["Unit_Cost"]).sum() if not df_op_stock.empty else 0.0
-                hist_pur_val = (pre_pur["Qty"] * pre_pur["Unit_Cost"]).sum() if not pre_pur.empty else 0.0
-                hist_out_val = pre_iss["Cost"].sum() if not pre_iss.empty else 0.0
-                tot_op_val = op_stock_val + hist_pur_val - hist_out_val
-                tot_in_val = (cur_pur["Qty"] * cur_pur["Unit_Cost"]).sum() if not cur_pur.empty else 0.0
-                tot_out_val = cur_iss["Cost"].sum() if not cur_iss.empty else 0.0
-                tot_clo_val = tot_op_val + tot_in_val - tot_out_val
-
-                for m_id in all_mats:
-                    mat_rows_match = df_mat[df_mat["Material_ID"] == m_id]
-                    m_name = mat_rows_match["Material_Name"].values[0] if not mat_rows_match.empty else m_id
-
-                    h_in = pre_pur[pre_pur["Material_ID"] == m_id]["Qty"].sum() if not pre_pur.empty else 0.0
-                    h_out = pre_iss[pre_iss["Material_ID"] == m_id]["Qty"].sum() if not pre_iss.empty else 0.0
-                    op_st = df_op_stock[df_op_stock["Material_ID"] == m_id]["Qty"].sum() if not df_op_stock.empty else 0.0
-                    open_qty = h_in - h_out + op_st
-                    in_qty = cur_pur[cur_pur["Material_ID"] == m_id]["Qty"].sum() if not cur_pur.empty else 0.0
-                    out_qty = cur_iss[cur_iss["Material_ID"] == m_id]["Qty"].sum() if not cur_iss.empty else 0.0
-                    close_qty = open_qty + in_qty - out_qty
-                    if open_qty == 0 and in_qty == 0 and out_qty == 0:
-                        continue
-
-                    m_layers = df_hist[(df_hist["Material_ID"] == m_id) & (df_hist["Date"] <= end_of_month)].copy()
-                    c_qty_needed = h_out + out_qty
-                    for idx, _ in m_layers.iterrows():
-                        avail = float(m_layers.at[idx, "Qty"])
-                        if c_qty_needed > 0 and avail > 0:
-                            take = min(avail, c_qty_needed)
-                            m_layers.at[idx, "Qty"] = avail - take
-                            c_qty_needed -= take
-                    close_val = float((m_layers["Qty"] * m_layers["Unit_Cost"]).sum()) if not m_layers.empty else 0.0
-                    if close_val < 0:
-                        close_val = 0.0
-                    per_mat_data.append({
-                        "Material_ID": m_id, "Material_Name": m_name,
-                        "Open_Qty": open_qty, "In_Qty": in_qty, "Out_Qty": out_qty,
-                        "Close_Qty": close_qty, "Close_Val": close_val
-                    })
-                    tot_op += open_qty
-                    tot_in += in_qty
-                    tot_out += out_qty
-                    tot_clo += close_qty
-
-                df_per_mat = pd.DataFrame(per_mat_data).sort_values(by="Material_Name") if per_mat_data else pd.DataFrame()
+                df_per_mat = compute_stock_audit(df_mat, df_op_stock, pre_pur, cur_pur, pre_iss, cur_iss, mat_cat_map)
+                df_cat = summarize_by_category(df_per_mat)
+                tot_op_val = float(df_cat["Open_Val"].sum())
+                tot_in_val = float(df_cat["In_Val"].sum())
+                tot_out_val = float(df_cat["Out_Val"].sum())
+                tot_clo_val = float(df_cat["Close_Val"].sum())
 
                 c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Opening Stock", f"{tot_op:,.0f} units", f"ETB {tot_op_val:,.2f}")
-                c2.metric("Stock In", f"+{tot_in:,.0f} units", f"ETB {tot_in_val:,.2f}")
-                c3.metric("Stock Out", f"-{tot_out:,.0f} units", f"ETB {tot_out_val:,.2f}")
-                c4.metric("Closing Stock", f"{tot_clo:,.0f} units", f"ETB {tot_clo_val:,.2f}")
+                c1.metric("Opening Balance", f"ETB {tot_op_val:,.2f}")
+                c2.metric("Stock In (+)", f"ETB {tot_in_val:,.2f}")
+                c3.metric("Stock Out (-)", f"ETB {tot_out_val:,.2f}")
+                c4.metric("Closing Balance", f"ETB {tot_clo_val:,.2f}")
 
                 if not df_per_mat.empty:
-                    st.markdown("**Per-Material Reconciliation Table:**")
+                    st.markdown("**Summary by Category (ETB):**")
+                    df_cat_show = df_cat.copy()
+                    df_cat_show.loc[len(df_cat_show)] = ["TOTAL", int(df_cat["Items"].sum()), tot_op_val, tot_in_val, tot_out_val, tot_clo_val]
                     st.dataframe(
-                        df_per_mat[["Material_Name", "Open_Qty", "In_Qty", "Out_Qty", "Close_Qty", "Close_Val"]]
+                        df_cat_show.rename(columns={"Open_Val": "Opening", "In_Val": "In (+)", "Out_Val": "Out (-)", "Close_Val": "Closing"})
+                        .style.format({"Opening": "{:,.2f}", "In (+)": "{:,.2f}", "Out (-)": "{:,.2f}", "Closing": "{:,.2f}"})
+                        .map(color_negative_red, subset=["Closing"]),
+                        use_container_width=True, hide_index=True
+                    )
+                    n_unc = int((df_per_mat["Category"].str.lower() == "uncategorized").sum())
+                    if n_unc:
+                        st.info(f"{n_unc} item(s) have no category. Fill the 'Category' column in the Materials sheet so they are grouped correctly.")
+
+                    st.markdown("**Stock Items by Category:**")
+                    cat_opts = ["All Categories"] + df_cat["Category"].tolist()
+                    sel_cat_a = st.selectbox("Show category:", cat_opts, key="audit_cat_view")
+                    df_show = df_per_mat if sel_cat_a == "All Categories" else df_per_mat[df_per_mat["Category"] == sel_cat_a]
+                    st.dataframe(
+                        df_show[["Category", "Material_Name", "Open_Qty", "Open_Val", "In_Qty", "In_Val", "Out_Qty", "Out_Val", "Close_Qty", "Close_Val"]]
                         .style.format({
-                            "Open_Qty": "{:,.0f}", "In_Qty": "{:,.0f}",
-                            "Out_Qty": "{:,.0f}", "Close_Qty": "{:,.0f}",
-                            "Close_Val": "ETB {:,.2f}"
+                            "Open_Qty": "{:,.0f}", "In_Qty": "{:,.0f}", "Out_Qty": "{:,.0f}", "Close_Qty": "{:,.0f}",
+                            "Open_Val": "{:,.2f}", "In_Val": "{:,.2f}", "Out_Val": "{:,.2f}", "Close_Val": "{:,.2f}"
                         })
-                        .map(color_negative_red, subset=["Close_Qty"]),
-                        use_container_width=True,
-                        hide_index=True
+                        .map(color_negative_red, subset=["Close_Qty", "Close_Val"]),
+                        use_container_width=True, hide_index=True
                     )
 
                     col_sig1, col_sig2 = st.columns(2)
                     sig_sk = col_sig1.text_input("Prepared By (Stock Keeper Name):", "_________________")
                     sig_mgr = col_sig2.text_input("Audited By (Manager Name):", "_________________")
 
-                    pdf_bytes = generate_stock_audit_pdf(
-                        sel_label, tot_op, tot_op_val, tot_in, tot_in_val,
-                        tot_out, tot_out_val, tot_clo, tot_clo_val, df_per_mat, sig_sk, sig_mgr
-                    )
+                    pdf_bytes = generate_stock_audit_pdf(sel_label, df_per_mat, sig_sk, sig_mgr)
                     st.download_button(
-                        "📥 Download Detailed Stock Audit (PDF)",
+                        "📥 Download Stock Audit by Category (PDF)",
                         data=pdf_bytes,
                         file_name=f"bed_solution_Stock_Audit_{sel_label.replace(' ', '_')}.pdf",
                         mime="application/pdf",
