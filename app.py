@@ -379,6 +379,12 @@ st.markdown("""
     /* desktop: keep the sidebar permanently open like a real ERP (phones keep the normal toggle) */
     @media (min-width: 992px) {
         [data-testid="stSidebarCollapseButton"], section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] button { display: none !important; }
+        /* force the sidebar open even if the browser remembered it as collapsed */
+        section[data-testid="stSidebar"], section[data-testid="stSidebar"][aria-expanded="false"] {
+            transform: none !important; margin-left: 0 !important; visibility: visible !important;
+            display: flex !important; min-width: 21rem !important; width: 21rem !important;
+        }
+        section[data-testid="stSidebar"] > div { visibility: visible !important; opacity: 1 !important; }
     }
     .block-container { padding-top: 1.4rem !important; padding-bottom: 3rem !important; max-width: 1600px; }
     ::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -1972,6 +1978,21 @@ if authenticate():
             end_date = pd.to_datetime("2100-01-01")
             filter_badge = "All Time"
             st.caption("Active Window: **All Time**")
+
+    # --- ALWAYS-VISIBLE MENU (safety net: works even if the sidebar arrow is missing) ---
+    with st.popover("☰ Modules & menu"):
+        for _k, _lbl in visible:
+            if st.button(_lbl, key=f"pop_nav_{_k}", use_container_width=True,
+                         type="primary" if _k == _active_module else "secondary"):
+                st.session_state["active_module"] = _k
+                st.rerun()
+        if st.button("🔄 Refresh data", key="pop_refresh", use_container_width=True):
+            if time.time() - st.session_state.get("_last_refresh", 0.0) >= 20:
+                st.session_state["_last_refresh"] = time.time()
+                st.cache_data.clear()
+                st.rerun()
+            else:
+                st.toast("Please wait a few seconds - this protects the Google API quota.")
 
     # --- EXECUTIVE HEADER BANNER ---
     st.markdown(f"""
