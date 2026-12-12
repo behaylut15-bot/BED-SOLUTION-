@@ -62,13 +62,16 @@ def get_clean_logo_path():
             im = Image.open(src).convert("RGBA")
             arr = np.array(im).astype(float)
             h, w = arr.shape[:2]
-            if arr[..., 3].min() < 250:                     # already transparent -> keep as is
+            _k0 = max(3, min(h, w) // 40)
+            _corner_alpha = np.concatenate([arr[:_k0, :_k0, 3].ravel(), arr[:_k0, -_k0:, 3].ravel(),
+                                            arr[-_k0:, :_k0, 3].ravel(), arr[-_k0:, -_k0:, 3].ravel()])
+            if _corner_alpha.mean() < 40:                   # corners already transparent -> keep as is
                 clean = im
             else:
                 k = max(3, min(h, w) // 40)
                 corners = np.concatenate([arr[:k, :k, :3].reshape(-1, 3), arr[:k, -k:, :3].reshape(-1, 3),
                                           arr[-k:, :k, :3].reshape(-1, 3), arr[-k:, -k:, :3].reshape(-1, 3)])
-                if corners.std(axis=0).max() > 18:          # background not a flat colour -> do not touch
+                if corners.std(axis=0).max() > 40:          # background not a flat colour -> do not touch
                     clean = None
                 else:
                     bg = np.median(corners, axis=0)
@@ -376,15 +379,9 @@ st.markdown("""
     [data-testid="stExpandSidebarButton"] button, [data-testid="collapsedControl"] button, [data-testid="stSidebarCollapsedControl"] button {
         color: #D4AF37 !important; background: rgba(31,56,100,.75) !important; border: 1px solid rgba(212,175,55,.35) !important; border-radius: 9px !important;
     }
-    /* desktop: keep the sidebar permanently open like a real ERP (phones keep the normal toggle) */
-    @media (min-width: 992px) {
-        [data-testid="stSidebarCollapseButton"], section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] button { display: none !important; }
-        /* force the sidebar open even if the browser remembered it as collapsed */
-        section[data-testid="stSidebar"], section[data-testid="stSidebar"][aria-expanded="false"] {
-            transform: none !important; margin-left: 0 !important; visibility: visible !important;
-            display: flex !important; min-width: 21rem !important; width: 21rem !important;
-        }
-        section[data-testid="stSidebar"] > div { visibility: visible !important; opacity: 1 !important; }
+    /* sidebar opens and closes normally; the collapse arrow inside it and the reopen arrow outside it are gold and always visible */
+    [data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebarCollapseButton"] {
+        visibility: visible !important; opacity: 1 !important; color: #D4AF37 !important;
     }
     .block-container { padding-top: 1.4rem !important; padding-bottom: 3rem !important; max-width: 1600px; }
     ::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -395,11 +392,12 @@ st.markdown("""
     section[data-testid="stSidebar"] { background: #0B101B !important; border-right: 1px solid rgba(255,255,255,.07); }
     section[data-testid="stSidebar"] .block-container, section[data-testid="stSidebar"] > div:first-child { padding-top: .6rem; }
     .brand-card {
-        text-align: center; padding: 18px 14px 14px; margin: 0 0 14px; border-radius: 14px;
-        background: linear-gradient(180deg, rgba(31,56,100,.38) 0%, rgba(13,18,29,.7) 100%);
-        border: 1px solid rgba(212,175,55,.24);
+        text-align: center; padding: 20px 16px 14px; border-radius: 18px; margin-bottom: 14px;
+        background: linear-gradient(160deg, rgba(31,56,100,.55) 0%, rgba(14,18,28,.95) 100%);
+        border: 1px solid rgba(212,175,55,.28); box-shadow: 0 10px 28px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.05);
     }
-    .brand-card img { width: 72%; height: auto; display: block; margin: 0 auto 4px; }
+    .brand-card img { width: 78%; max-width: 190px; height: auto; display: block; margin: 0 auto 6px;
+        border-radius: 14px; filter: drop-shadow(0 6px 14px rgba(0,0,0,.45)); }
     .brand-line { height: 1px; margin: 10px 0 8px; background: linear-gradient(90deg, transparent, rgba(212,175,55,.55), transparent); }
     .brand-sub { font-size: 10px; letter-spacing: 2.4px; text-transform: uppercase; color: #D4AF37; font-weight: 700; }
     .login-brand { margin-bottom: 18px; }
