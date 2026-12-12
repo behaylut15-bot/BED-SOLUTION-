@@ -375,6 +375,24 @@ st.markdown("""
     .user-badge { padding: 11px 12px !important; border-radius: 10px !important; font-size: 13px; }
     section[data-testid="stSidebar"] h3 { font-size: 13px !important; letter-spacing: 1.2px; text-transform: uppercase; color: #8FA0BD; }
 
+    /* ---- sidebar module navigation ---- */
+    .nav-title { font-size: 10px; letter-spacing: 2.4px; color: #5E6E8C; font-weight: 700; margin: 4px 6px 0; }
+    .nav-group { font-size: 10.5px; letter-spacing: 1.7px; text-transform: uppercase; color: #D4AF37; font-weight: 700; margin: 14px 6px 4px; opacity: .92; }
+    section[data-testid="stSidebar"] div[class*="st-key-nav_"] { margin-bottom: -10px; }
+    section[data-testid="stSidebar"] div[class*="st-key-nav_"] button {
+        justify-content: flex-start !important; background: transparent !important; color: #AEBBD2 !important;
+        border: 1px solid transparent !important; border-left: 3px solid transparent !important; box-shadow: none !important;
+        padding: 6px 12px !important; min-height: 0 !important; border-radius: 8px !important; font-size: 13.5px !important; font-weight: 500 !important;
+    }
+    section[data-testid="stSidebar"] div[class*="st-key-nav_"] button p { text-align: left !important; width: 100%; font-size: 13.5px !important; }
+    section[data-testid="stSidebar"] div[class*="st-key-nav_"] button:hover { background: rgba(255,255,255,.06) !important; color: #FFFFFF !important; }
+    section[data-testid="stSidebar"] div[class*="st-key-nav_"] button[kind="primary"],
+    section[data-testid="stSidebar"] div[class*="st-key-nav_"] button[data-testid="stBaseButton-primary"] {
+        background: linear-gradient(90deg, rgba(41,73,130,.9) 0%, rgba(31,56,100,.25) 100%) !important; color: #F5D77F !important;
+        border-left: 3px solid #D4AF37 !important; font-weight: 700 !important; filter: none !important;
+    }
+    section[data-testid="stSidebar"] div[class*="st-key-nav_"] button[kind="primary"] p { font-weight: 700 !important; }
+
     /* ---- top bar (replaces the oversized banner) ---- */
     .erp-topbar {
         display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
@@ -1505,6 +1523,34 @@ if authenticate():
         except Exception:
             return pd.NaT
 
+    # =====================================================================
+    # ERP MODULE REGISTRY (sidebar navigation) + ROLE-BASED ACCESS
+    # =====================================================================
+    NAV_GROUPS = [
+        ("Command",        [("exec", "📊", "Executive Summary")]),
+        ("Operations",     [("prod", "🏭", "Production"), ("issues", "📋", "Material Issues"), ("assets", "🛠️", "Assets & Machinery")]),
+        ("Supply Chain",   [("inv", "📦", "Inventory"), ("request", "📝", "Purchase Request"),
+                            ("purch", "🛒", "Purchaser & Approver"), ("sup", "🧾", "Suppliers")]),
+        ("Finance",        [("sales", "💰", "Sales & Income Statement"), ("sup_audit", "💳", "Supplier Audit")]),
+        ("Control & Insight", [("stock_audit", "🧮", "Stock Audit"), ("analytics", "📈", "Advanced Analytics")]),
+    ]
+    NAV_INDEX = {k: (g, icon, label) for g, items in NAV_GROUPS for k, icon, label in items}
+    ALL_TABS = [(k, f"{icon} {label}") for g, items in NAV_GROUPS for k, icon, label in items]
+    if role == "manager":
+        allowed_keys = [k for k, _ in ALL_TABS]
+    elif role == "maker":
+        allowed_keys = ["request", "assets", "stock_audit", "inv"]
+    elif role in ("purchaser", "approver"):
+        allowed_keys = ["purch"]
+    else:
+        st.error(f"❌ Unknown role: '{role}'. Contact Admin.")
+        st.stop()
+    visible = [(k, l) for k, l in ALL_TABS if k in allowed_keys]
+    _visible_keys = [k for k, _ in visible]
+    if st.session_state.get("active_module") not in _visible_keys:
+        st.session_state["active_module"] = _visible_keys[0]
+    _active_module = st.session_state["active_module"]
+
     with st.sidebar:
         _lh_side = logo_html(150)
         if _lh_side:
@@ -1520,6 +1566,19 @@ if authenticate():
         if b_col2.button("🚪 Logout", use_container_width=True):
             del st.session_state.user
             st.rerun()
+
+        # ---- module navigation ----
+        st.markdown('<div class="nav-title">MODULES</div>', unsafe_allow_html=True)
+        for _gname, _items in NAV_GROUPS:
+            _items = [it for it in _items if it[0] in _visible_keys]
+            if not _items:
+                continue
+            st.markdown(f'<div class="nav-group">{_gname}</div>', unsafe_allow_html=True)
+            for _k, _icon, _label in _items:
+                if st.button(f"{_icon}  {_label}", key=f"nav_{_k}", use_container_width=True,
+                             type="primary" if _k == _active_module else "secondary"):
+                    st.session_state["active_module"] = _k
+                    st.rerun()
 
         st.divider()
         st.markdown("### 📅 Ethiopian Date Window")
@@ -1571,8 +1630,8 @@ if authenticate():
     st.markdown(f"""
         <div class="erp-topbar">
             <div>
-                <div class="erp-crumb">bed solution &nbsp;/&nbsp; Executive Command</div>
-                <div class="erp-title">Executive Operations &amp; Financial Command</div>
+                <div class="erp-crumb">bed solution &nbsp;/&nbsp; {NAV_INDEX[_active_module][0]}</div>
+                <div class="erp-title">{NAV_INDEX[_active_module][1]}&nbsp; {NAV_INDEX[_active_module][2]}</div>
             </div>
             <div class="erp-chips">
                 <span class="erp-chip">&#128197; {filter_badge}</span>
@@ -1970,40 +2029,12 @@ if authenticate():
             f"Negative stock balance detected on {len(neg_stock_items)} material code(s) — check issue dates vs. purchases/opening stock."
         )
 
-    # =====================================================================
-    # ROLE-BASED TAB VISIBILITY
-    # =====================================================================
-    ALL_TABS = [
-        ("exec", "📊 Exec Summary"),
-        ("prod", "🏭 Production"),
-        ("issues", "📋 Material Issues"),
-        ("sales", "🛒 Sales & Income Statement"),
-        ("inv", "📦 Inventory"),
-        ("assets", "🛠️ Assets & Machinery"),
-        ("sup", "🧾 Suppliers"),
-        ("stock_audit", "📈 Stock Audit"),
-        ("sup_audit", "💳 Supplier Audit"),
-        ("request", "📝 Purchase Request"),
-        ("purch", "🛒 Purchaser & Approver"),
-        ("analytics", "📈 Advanced Analytics")
-    ]
-    if role == "manager":
-        allowed_keys = [k for k, _ in ALL_TABS]
-    elif role == "maker":
-        allowed_keys = ["request", "assets", "stock_audit", "inv"]
-    elif role in ("purchaser", "approver"):
-        allowed_keys = ["purch"]
-    else:
-        st.error(f"❌ Unknown role: '{role}'. Contact Admin.")
-        st.stop()
-
-    visible = [(k, l) for k, l in ALL_TABS if k in allowed_keys]
-    tabs_objs = st.tabs([l for _, l in visible])
-    tab_map = {k: t for (k, _), t in zip(visible, tabs_objs)}
+    # Sidebar navigation decides which module is drawn; only that module's code runs (faster, cleaner).
+    tab_map = {k: None for k, _ in visible}
 
     # --- TAB: EXECUTIVE SUMMARY ---
-    if "exec" in tab_map:
-        with tab_map["exec"]:
+    if "exec" in tab_map and _active_module == "exec":
+        with st.container():
             if health_warnings:
                 bullets = "<br>".join(f"• {w}" for w in health_warnings)
                 st.markdown(
@@ -2059,8 +2090,8 @@ if authenticate():
                     st.info("Need both production and sales records in this range to compare.")
 
     # --- TAB: PRODUCTION ---
-    if "prod" in tab_map:
-        with tab_map["prod"]:
+    if "prod" in tab_map and _active_module == "prod":
+        with st.container():
             st.markdown("### 🏭 Production Performance & Batch Costing")
             if not df_prod_filt.empty:
                 zero_cost_batches = df_prod_filt[df_prod_filt["Direct_Mat_Cost"] == 0]["Batch_ID"].unique()
@@ -2171,8 +2202,8 @@ if authenticate():
     # =====================================================================
     # TAB: MATERIAL ISSUES (ONE-BY-ONE BREAKDOWN + ANALYSIS + EMPLOYEE FILTER + PDF)
     # =====================================================================
-    if "issues" in tab_map:
-        with tab_map["issues"]:
+    if "issues" in tab_map and _active_module == "issues":
+        with st.container():
             st.markdown("### 📋 Material Issues Breakdown & Analysis")
             st.caption("Inspect every individual material issue record one by one alongside material, employee, category, and batch/workshop analysis.")
 
@@ -2464,8 +2495,8 @@ if authenticate():
                 st.info("No material issue records found in Material_Issues.")
 
     # --- TAB: SALES & COGS ---
-    if "sales" in tab_map:
-        with tab_map["sales"]:
+    if "sales" in tab_map and _active_module == "sales":
+        with st.container():
             if not df_sales_filt.empty:
                 df_sales_filt["Eth_Year"] = df_sales_filt["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
                 df_sales_filt["Eth_Month"] = df_sales_filt["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
@@ -2668,8 +2699,8 @@ if authenticate():
                 st.info("No sales data in this range.")
 
     # --- TAB: INVENTORY ---
-    if "inv" in tab_map:
-        with tab_map["inv"]:
+    if "inv" in tab_map and _active_module == "inv":
+        with st.container():
             t1, t2 = st.tabs(["🧱 Raw Materials", "🛋️ Finished Goods"])
             with t1:
                 if current_stock:
@@ -2707,8 +2738,8 @@ if authenticate():
                     st.info("No finished goods production records found.")
 
     # --- TAB: ASSETS & MACHINERY ---
-    if "assets" in tab_map:
-        with tab_map["assets"]:
+    if "assets" in tab_map and _active_module == "assets":
+        with st.container():
             st.markdown("### 🛠️ Assets & Machinery Command")
             st.caption("Track machinery and fixed asset movements (`In` / `Out`), damage expenses, and purchase requests.")
 
@@ -2857,8 +2888,8 @@ if authenticate():
                 st.info("No damaged asset expenses registered.")
 
     # --- TAB: SUPPLIERS ---
-    if "sup" in tab_map:
-        with tab_map["sup"]:
+    if "sup" in tab_map and _active_module == "sup":
+        with st.container():
             if supplier_balances:
                 df_sup_bal = pd.DataFrame(list(supplier_balances.items()), columns=["Supplier_ID", "Balance"])
                 df_sup_bal = df_sup_bal[df_sup_bal["Balance"] > 0]
@@ -2879,8 +2910,8 @@ if authenticate():
                 st.info("No supplier balance records found.")
 
     # --- TAB: STOCK AUDIT ---
-    if "stock_audit" in tab_map:
-        with tab_map["stock_audit"]:
+    if "stock_audit" in tab_map and _active_module == "stock_audit":
+        with st.container():
             if audit_month_opts:
                 selected_month = st.selectbox("Select Month to Audit:", audit_month_opts, format_func=lambda x: x[2])
                 sel_y, sel_m, sel_label = selected_month
@@ -2952,8 +2983,8 @@ if authenticate():
                 st.info("No data available.")
 
     # --- TAB: SUPPLIER AUDIT ---
-    if "sup_audit" in tab_map:
-        with tab_map["sup_audit"]:
+    if "sup_audit" in tab_map and _active_module == "sup_audit":
+        with st.container():
             if audit_month_opts:
                 selected_month_sup = st.selectbox("Select Month to Audit Suppliers:", audit_month_opts, format_func=lambda x: x[2], key="sup_audit")
                 sel_y_s, sel_m_s, sel_label_s = selected_month_sup
@@ -3065,8 +3096,8 @@ if authenticate():
     # =====================================================================
     # TAB: PURCHASE REQUEST (MAKER)
     # =====================================================================
-    if "request" in tab_map:
-        with tab_map["request"]:
+    if "request" in tab_map and _active_module == "request":
+        with st.container():
             st.markdown("### 📝 Purchase Request Workspace")
             st.caption(f"Signed in as **{user_name}** • Build and submit material or asset purchase requests.")
 
@@ -3293,8 +3324,8 @@ if authenticate():
     # =====================================================================
     # TAB: PURCHASER & APPROVER
     # =====================================================================
-    if "purch" in tab_map:
-        with tab_map["purch"]:
+    if "purch" in tab_map and _active_module == "purch":
+        with st.container():
             REP_SHEET = "Purchase_Reports"
             REQ_SHEET = "Purchase_Requests"
             REP_HEADERS = [
@@ -3602,8 +3633,8 @@ if authenticate():
     # =====================================================================
     # TAB: ADVANCED ANALYTICS (MANAGER EXCLUSIVE)
     # =====================================================================
-    if "analytics" in tab_map:
-        with tab_map["analytics"]:
+    if "analytics" in tab_map and _active_module == "analytics":
+        with st.container():
             st.markdown("### 📈 Operational & Financial Intelligence")
             st.caption("Unit economics, stock runway, supplier cost behavior, and tied-up capital.")
 
