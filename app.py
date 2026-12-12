@@ -353,8 +353,22 @@ st.markdown("""
 st.markdown("""
     <style>
     /* ---- app chrome: look like a product, not a Streamlit demo ---- */
-    #MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"], .stDeployButton { display: none !important; }
-    header[data-testid="stHeader"] { background: transparent !important; }
+    /* hide only the Fork / GitHub / menu items - NOT the whole toolbar (it holds the open-sidebar arrow) */
+    #MainMenu, footer, [data-testid="stDecoration"], .stDeployButton, [data-testid="stAppDeployButton"],
+    [data-testid="stToolbarActions"], [data-testid="stMainMenu"] { display: none !important; }
+    header[data-testid="stHeader"], [data-testid="stToolbar"] { background: transparent !important; }
+
+    /* the sidebar holds the date window, refresh and module menu: its open-arrow must always be reachable */
+    [data-testid="stExpandSidebarButton"], [data-testid="collapsedControl"], [data-testid="stSidebarCollapsedControl"] {
+        display: flex !important; visibility: visible !important; opacity: 1 !important;
+    }
+    [data-testid="stExpandSidebarButton"] button, [data-testid="collapsedControl"] button, [data-testid="stSidebarCollapsedControl"] button {
+        color: #D4AF37 !important; background: rgba(31,56,100,.75) !important; border: 1px solid rgba(212,175,55,.35) !important; border-radius: 9px !important;
+    }
+    /* desktop: keep the sidebar permanently open like a real ERP (phones keep the normal toggle) */
+    @media (min-width: 992px) {
+        [data-testid="stSidebarCollapseButton"], section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] button { display: none !important; }
+    }
     .block-container { padding-top: 1.4rem !important; padding-bottom: 3rem !important; max-width: 1600px; }
     ::-webkit-scrollbar { width: 8px; height: 8px; }
     ::-webkit-scrollbar-thumb { background: rgba(148,163,184,.28); border-radius: 8px; }
