@@ -12,6 +12,8 @@ from kenat import Kenat
 import os
 import urllib.request
 from collections import defaultdict
+import time
+import threading
 
 LOGO_REMOVE_BG = True   # True = auto-remove a solid logo background (cleaner on dark UI). False = show logo exactly as the file.
 
@@ -41,6 +43,7 @@ def _logo_size_mm(path, max_h=14.0, max_w=36.0):
 
 _LOGO_MEMO = {}
 
+@st.cache_resource(show_spinner=False)
 def get_clean_logo_path():
     """
     Returns a transparent-background copy of the logo (PNG) so it sits cleanly on dark/navy surfaces
@@ -91,6 +94,7 @@ def get_clean_logo_path():
     _LOGO_MEMO["clean"] = result
     return result
 
+@st.cache_data(show_spinner=False)
 def logo_html(width_px=150):
     """Logo as an inline <img> (clean version preferred) for the sidebar / login card."""
     path = get_clean_logo_path() or find_logo_path()
@@ -138,15 +142,22 @@ _DMG_EXP_HEADERS = [
 ]
 
 # --- AUTO-DOWNLOAD FONTS ---
-font_ready = False
-try:
-    if not os.path.exists("DejaVuSans.ttf"):
-        urllib.request.urlretrieve("https://unpkg.com/dejavu-fonts-ttf@2.37/ttf/DejaVuSans.ttf", "DejaVuSans.ttf")
-    if not os.path.exists("DejaVuSans-Bold.ttf"):
-        urllib.request.urlretrieve("https://unpkg.com/dejavu-fonts-ttf@2.37/ttf/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf")
-    font_ready = os.path.exists("DejaVuSans.ttf") and os.path.exists("DejaVuSans-Bold.ttf")
-except Exception:
-    font_ready = False
+@st.cache_resource(ttl=600, show_spinner=False)
+def _ensure_fonts():
+    """Download PDF fonts once per server process. Timeout so a slow network never freezes startup."""
+    base = "https://unpkg.com/dejavu-fonts-ttf@2.37/ttf/"
+    try:
+        for fn in ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf"):
+            if not os.path.exists(fn):
+                with urllib.request.urlopen(base + fn, timeout=8) as resp:
+                    blob = resp.read()
+                with open(fn, "wb") as fh:
+                    fh.write(blob)
+        return os.path.exists("DejaVuSans.ttf") and os.path.exists("DejaVuSans-Bold.ttf")
+    except Exception:
+        return False
+
+font_ready = _ensure_fonts()
 
 # --- REFINED EDITORIAL & EXECUTIVE INTERFACE CSS ---
 st.markdown("""
@@ -463,6 +474,21 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # --- HELPERS ---
+@st.cache_resource(show_spinner=False)
+def _eth_store():
+    return {}
+
+def _eth_dict(x):
+    """Ethiopian calendar conversion, remembered across reruns (the same dates repeat thousands of times)."""
+    store = _eth_store()
+    v = store.get(x)
+    if v is None:
+        v = Kenat(x).get_ethiopian()
+        if len(store) > 30000:
+            store.clear()
+        store[x] = v
+    return v
+
 def _resolve_sheet_url():
     for key in ("bed_solution_url", "BED_SOLUTION_URL", "bed solution_url", "BED_SOLUTION_url", "sheet_url", "liq_url"):
         val = st.secrets.get(key)
@@ -591,25 +617,97 @@ def get_google_creds():
         pass
     return service_account.Credentials.from_service_account_file("key.json", scopes=scope)
 
+# ---------- Google Sheets access layer (quota-aware) ----------
+_READ_LIMIT_PER_MIN = 60   # default per-user Sheets API quota; adjust if your Cloud project differs
+
+@st.cache_resource(show_spinner=False)
+def _api_log():
+    return {"t": [], "lock": threading.Lock()}
+
+def note_api(n=1):
+    """Record real Google API requests (shared by all sessions) so the sidebar can show the live budget."""
+    log = _api_log()
+    now = time.time()
+    with log["lock"]:
+        log["t"] = [x for x in log["t"] if now - x < 60] + [now] * int(n)
+
+def api_calls_last_minute():
+    log = _api_log()
+    now = time.time()
+    with log["lock"]:
+        log["t"] = [x for x in log["t"] if now - x < 60]
+        return len(log["t"])
+
+def gs_retry(fn, *args, tries=4, **kwargs):
+    """Call a gspread function, backing off on 429 / 5xx instead of crashing."""
+    delay = 1.5
+    for attempt in range(tries):
+        note_api()
+        try:
+            return fn(*args, **kwargs)
+        except gspread.exceptions.APIError as e:
+            code = getattr(getattr(e, "response", None), "status_code", 0)
+            if code in (429, 500, 502, 503) and attempt < tries - 1:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise
+
+@st.cache_resource(ttl=1800, show_spinner=False)
+def _spreadsheet_handle(url):
+    return gspread.authorize(get_google_creds()).open_by_url(url)
+
 def _get_sheets_global():
-    creds = get_google_creds()
     sheet_url = _resolve_sheet_url()
     if not sheet_url:
         raise ValueError("Missing Google Sheet URL in Streamlit Secrets.")
-    return gspread.authorize(creds).open_by_url(sheet_url)
+    return _spreadsheet_handle(sheet_url)
+
+@st.cache_resource(show_spinner=False)
+def _ws_registry():
+    return {"ws": {}, "ready": set()}
+
+def _worksheet(ws_name):
+    reg = _ws_registry()
+    ws = reg["ws"].get(ws_name)
+    if ws is None:
+        ws = gs_retry(_get_sheets_global().worksheet, ws_name)
+        reg["ws"][ws_name] = ws
+    return ws
 
 def _ensure_sheet(ws_name, headers):
-    sh = _get_sheets_global()
+    reg = _ws_registry()
     try:
-        ws = sh.worksheet(ws_name)
-        first_row = [str(h).strip() for h in ws.row_values(1)]
-        if not first_row or first_row[0] != headers[0]:
-            ws.insert_row(headers, index=1)
-        return ws
+        ws = _worksheet(ws_name)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=ws_name, rows=2000, cols=len(headers))
-        ws.append_row(headers)
+        ws = gs_retry(_get_sheets_global().add_worksheet, title=ws_name, rows=2000, cols=len(headers))
+        gs_retry(ws.append_row, headers)
+        reg["ws"][ws_name] = ws
+        reg["ready"].add(ws_name)
         return ws
+    if ws_name not in reg["ready"]:          # header check once per server process, not on every click
+        first_row = [str(h).strip() for h in gs_retry(ws.row_values, 1)]
+        if not first_row or first_row[0] != headers[0]:
+            gs_retry(ws.insert_row, headers, index=1)
+        reg["ready"].add(ws_name)
+    return ws
+
+@st.cache_data(ttl=45, show_spinner=False)
+def read_sheet_records(ws_name):
+    """Cached read of one worksheet as a list of dicts. Raises on API failure so callers can show it."""
+    all_vals = gs_retry(_worksheet(ws_name).get_all_values)
+    if not all_vals or len(all_vals) < 2:
+        return []
+    headers = [str(h).strip() for h in all_vals[0]]
+    if not headers or headers[0] == "":
+        return []
+    data = []
+    for row in all_vals[1:]:
+        if not any(row):
+            continue
+        row = list(row) + [""] * (len(headers) - len(row)) if len(row) < len(headers) else list(row)[:len(headers)]
+        data.append(dict(zip(headers, row)))
+    return data
 
 def _get_all_records_robust(ws):
     try:
@@ -650,6 +748,232 @@ def _find_all_matching_rows(ws, match_fn):
     except Exception:
         pass
     return out
+
+# ============================================================
+# ADVANCED ERP ENGINES (pure pandas - no Google API calls, safe to run on every rerun)
+# ============================================================
+import math as _math
+
+def _id_set(df, col):
+    if df is None or df.empty or col not in df.columns:
+        return set()
+    return {str(v).strip() for v in df[col].dropna() if str(v).strip() not in ("", "nan", "None", "<NA>")}
+
+def compute_reorder_plan(df_mat, current_stock, issues_df, df_pur, df_sup,
+                         lead_days=7, cover_days=30, window_days=60):
+    """
+    Suggest what to buy. Daily burn = qty issued in the last `window_days` of recorded activity.
+    Target stock = burn x (lead_days + cover_days), never below the material's Reorder_Level.
+    """
+    cols = ["Priority", "Material_ID", "Material_Name", "On_Hand", "Reorder_Level", "Daily_Burn",
+            "Days_Left", "Suggested_Qty", "Last_Supplier", "Last_Unit_Cost", "Est_Cost_ETB", "Why"]
+    if df_mat is None or df_mat.empty or "Material_ID" not in df_mat.columns:
+        return pd.DataFrame(columns=cols)
+
+    burn = {}
+    if issues_df is not None and not issues_df.empty and {"Date", "Material_ID", "Qty"} <= set(issues_df.columns):
+        iss = issues_df[["Date", "Material_ID", "Qty"]].copy()
+        iss["Date"] = pd.to_datetime(iss["Date"], errors="coerce")
+        iss["Qty"] = pd.to_numeric(iss["Qty"], errors="coerce").fillna(0.0)
+        iss = iss.dropna(subset=["Date"])
+        if not iss.empty:
+            anchor = min(iss["Date"].max().normalize(), pd.Timestamp.today().normalize())
+            since = anchor - pd.Timedelta(days=int(window_days))
+            recent = iss[(iss["Date"] > since) & (iss["Date"] <= anchor + pd.Timedelta(days=1))]
+            burn = (recent.groupby("Material_ID")["Qty"].sum() / max(1, int(window_days))).to_dict()
+
+    last_sup, last_cost = {}, {}
+    if df_pur is not None and not df_pur.empty and "Material_ID" in df_pur.columns:
+        p = df_pur.sort_values(by="Date") if "Date" in df_pur.columns else df_pur
+        sup_name = dict(zip(df_sup["Supplier_ID"], df_sup["Supplier_Name"])) if (
+            df_sup is not None and not df_sup.empty and {"Supplier_ID", "Supplier_Name"} <= set(df_sup.columns)) else {}
+        for m_id, g in p.groupby("Material_ID"):
+            lr = g.iloc[-1]
+            sid = str(lr.get("Supplier_ID", "")).strip()
+            last_sup[m_id] = sup_name.get(sid, sid)
+            try:
+                last_cost[m_id] = float(lr.get("Unit_Cost", 0.0) or 0.0)
+            except Exception:
+                last_cost[m_id] = 0.0
+
+    rows = []
+    for _, m in df_mat.iterrows():
+        m_id = str(m.get("Material_ID", "")).strip()
+        if not m_id:
+            continue
+        name = str(m.get("Material_Name", m_id)).strip()
+        try:
+            rl = float(m.get("Reorder_Level", 0) or 0)
+        except Exception:
+            rl = 0.0
+        on_hand = float(current_stock.get(m_id, 0.0) or 0.0)
+        b = float(burn.get(m_id, 0.0))
+        days_left = (on_hand / b) if (b > 0 and on_hand > 0) else (0.0 if on_hand <= 0 and b > 0 else 999.0)
+        target = max(b * (lead_days + cover_days), rl)
+        need = target - on_hand
+        if need <= 0.0001:
+            continue
+        qty = float(_math.ceil(need))
+        if on_hand <= 0 and b > 0:
+            prio, why = "1-Critical", "Out of stock but still being consumed"
+        elif b > 0 and days_left <= lead_days:
+            prio, why = "1-Critical", f"Runs out in {days_left:.1f}d - before a {lead_days}d delivery can arrive"
+        elif rl > 0 and on_hand <= rl:
+            prio, why = "2-High", "At or below reorder level"
+        elif b > 0 and days_left <= lead_days + cover_days:
+            prio, why = "3-Plan", f"Only {days_left:.0f}d of cover left"
+        else:
+            prio, why = "3-Plan", "Below target stock"
+        uc = float(last_cost.get(m_id, 0.0))
+        rows.append({"Priority": prio, "Material_ID": m_id, "Material_Name": name, "On_Hand": on_hand,
+                     "Reorder_Level": rl, "Daily_Burn": b, "Days_Left": days_left, "Suggested_Qty": qty,
+                     "Last_Supplier": last_sup.get(m_id, ""), "Last_Unit_Cost": uc,
+                     "Est_Cost_ETB": qty * uc, "Why": why})
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    return pd.DataFrame(rows, columns=cols).sort_values(by=["Priority", "Days_Left"]).reset_index(drop=True)
+
+
+def compute_ap_aging(df_op_pay, df_pur, df_pay, df_sup, as_of=None):
+    """
+    Supplier payables aging. Payments are applied to the OLDEST charges first (opening balance, then credit
+    purchases by date). What is still unpaid is bucketed by the age of the charge.
+    """
+    as_of = pd.Timestamp(as_of if as_of is not None else pd.Timestamp.today()).normalize()
+    bucket_cols = ["Opening_Unaged", "0-30", "31-60", "61-90", "90+"]
+    opening, dated, paid = defaultdict(float), defaultdict(list), defaultdict(float)
+
+    if df_op_pay is not None and not df_op_pay.empty and {"Supplier_ID", "Amount_Owed"} <= set(df_op_pay.columns):
+        for _, r in df_op_pay.iterrows():
+            sid = str(r["Supplier_ID"]).strip()
+            if sid and sid not in ("nan", "None", "<NA>"):
+                opening[sid] += float(r["Amount_Owed"] or 0.0)
+    if df_pur is not None and not df_pur.empty and {"Supplier_ID", "Qty", "Unit_Cost", "Payment_Type"} <= set(df_pur.columns):
+        cr = df_pur[df_pur["Payment_Type"] == "Credit"]
+        for _, r in cr.iterrows():
+            sid = str(r["Supplier_ID"]).strip()
+            if sid and sid not in ("nan", "None", "<NA>"):
+                dated[sid].append((r.get("Date"), float(r["Qty"]) * float(r["Unit_Cost"])))
+    if df_pay is not None and not df_pay.empty and {"Supplier_ID", "Amount"} <= set(df_pay.columns):
+        for _, r in df_pay.iterrows():
+            sid = str(r["Supplier_ID"]).strip()
+            if sid and sid not in ("nan", "None", "<NA>"):
+                paid[sid] += float(r["Amount"] or 0.0)
+
+    sup_name = dict(zip(df_sup["Supplier_ID"], df_sup["Supplier_Name"])) if (
+        df_sup is not None and not df_sup.empty and {"Supplier_ID", "Supplier_Name"} <= set(df_sup.columns)) else {}
+
+    out = []
+    for sid in sorted(set(opening) | set(dated) | set(paid)):
+        remaining_pay = paid.get(sid, 0.0)
+        charges = []
+        op = opening.get(sid, 0.0)
+        if op < 0:                       # a negative opening balance is an advance we already hold
+            remaining_pay += -op
+        elif op > 0:
+            charges.append((pd.NaT, op))
+        ds = [(d if pd.notna(d) else pd.NaT, a) for d, a in dated.get(sid, [])]
+        ds_ok = sorted([x for x in ds if pd.notna(x[0])], key=lambda x: x[0])
+        ds_bad = [x for x in ds if pd.isna(x[0])]
+        charges += ds_ok + ds_bad
+        b = {c: 0.0 for c in bucket_cols}
+        oldest = 0
+        for d, amt in charges:
+            take = min(remaining_pay, amt)
+            remaining_pay -= take
+            left = amt - take
+            if left <= 0.005:
+                continue
+            if pd.isna(d):
+                b["Opening_Unaged"] += left
+                continue
+            age = max(0, int((as_of - pd.Timestamp(d).normalize()).days))
+            oldest = max(oldest, age)
+            key = "0-30" if age <= 30 else "31-60" if age <= 60 else "61-90" if age <= 90 else "90+"
+            b[key] += left
+        total = sum(b.values())
+        advance = max(0.0, remaining_pay)
+        if total <= 0.005 and advance <= 0.005:
+            continue
+        row = {"Supplier_ID": sid, "Supplier_Name": sup_name.get(sid, sid)}
+        row.update(b)
+        row.update({"Total_Outstanding": total, "Advance_Credit": advance, "Oldest_Open_Days": oldest})
+        out.append(row)
+    cols = ["Supplier_ID", "Supplier_Name"] + bucket_cols + ["Total_Outstanding", "Advance_Credit", "Oldest_Open_Days"]
+    if not out:
+        return pd.DataFrame(columns=cols)
+    return pd.DataFrame(out, columns=cols).sort_values(by="Total_Outstanding", ascending=False).reset_index(drop=True)
+
+
+def run_integrity_checks(df_mat, df_sup, df_pur, df_issues, df_pay, df_sales, df_prod, current_stock, missing_batches):
+    """Cheap, in-memory data-quality audit. Returns a DataFrame: Severity, Area, Issue, Count, Examples."""
+    found = []
+    today = pd.Timestamp.today().normalize()
+
+    def add(sev, area, issue, count, examples=""):
+        if count:
+            found.append({"Severity": sev, "Area": area, "Issue": issue, "Count": int(count), "Examples": str(examples)[:140]})
+
+    def ex(vals, n=5):
+        vals = [str(v) for v in list(vals)[:n]]
+        return ", ".join(vals)
+
+    mat_ids, sup_ids = _id_set(df_mat, "Material_ID"), _id_set(df_sup, "Supplier_ID")
+
+    if df_pur is not None and not df_pur.empty:
+        pm = _id_set(df_pur, "Material_ID") - mat_ids
+        add("High", "Purchases", "Material_ID not found in Materials master", len(pm), ex(sorted(pm)))
+        ps = _id_set(df_pur, "Supplier_ID") - sup_ids
+        add("High", "Purchases", "Supplier_ID not found in Suppliers master", len(ps), ex(sorted(ps)))
+        if {"Qty", "Unit_Cost"} <= set(df_pur.columns):
+            bad = df_pur[(df_pur["Qty"] <= 0) | (df_pur["Unit_Cost"] <= 0)]
+            add("High", "Purchases", "Rows with zero/negative quantity or unit cost", len(bad))
+            key = [c for c in ["Date", "Supplier_ID", "Material_ID", "Qty", "Unit_Cost"] if c in df_pur.columns]
+            if len(key) >= 4:
+                dup = df_pur.duplicated(subset=key, keep=False)
+                add("Medium", "Purchases", "Identical purchase rows (possible double entry)", int(dup.sum()) // 2 or int(dup.sum()))
+            pos = df_pur[df_pur["Unit_Cost"] > 0]
+            g = pos.groupby("Material_ID")["Unit_Cost"]
+            med, cnt = g.transform("median"), g.transform("count")
+            out = pos[(cnt >= 4) & ((pos["Unit_Cost"] > 3 * med) | (pos["Unit_Cost"] < med / 3.0))]
+            add("Medium", "Purchases", "Unit cost >3x or <1/3 of that material's median (typo?)", len(out),
+                ex(out["Material_ID"].unique()))
+        if "Date" in df_pur.columns:
+            add("Medium", "Purchases", "Missing or unreadable date", int(df_pur["Date"].isna().sum()))
+            add("Medium", "Purchases", "Dated in the future", int((df_pur["Date"] > today + pd.Timedelta(days=1)).sum()))
+
+    if df_issues is not None and not df_issues.empty:
+        im = _id_set(df_issues, "Material_ID") - mat_ids
+        add("High", "Material Issues", "Material_ID not found in Materials master", len(im), ex(sorted(im)))
+        if "Qty" in df_issues.columns:
+            add("Medium", "Material Issues", "Rows with zero/negative quantity", int((df_issues["Qty"] <= 0).sum()))
+        if "Date" in df_issues.columns:
+            add("Medium", "Material Issues", "Missing or unreadable date", int(df_issues["Date"].isna().sum()))
+            add("Medium", "Material Issues", "Dated in the future", int((df_issues["Date"] > today + pd.Timedelta(days=1)).sum()))
+
+    if df_pay is not None and not df_pay.empty:
+        pp = _id_set(df_pay, "Supplier_ID") - sup_ids
+        add("High", "Supplier Payments", "Supplier_ID not found in Suppliers master", len(pp), ex(sorted(pp)))
+        if "Date" in df_pay.columns:
+            add("Medium", "Supplier Payments", "Missing or unreadable date", int(df_pay["Date"].isna().sum()))
+
+    if df_sales is not None and not df_sales.empty and "Date" in df_sales.columns:
+        add("Medium", "Sales", "Missing or unreadable date", int(df_sales["Date"].isna().sum()))
+    if missing_batches:
+        add("High", "Sales", "Sales reference a Batch_ID with no production record (COGS = 0)", len(missing_batches), ex(missing_batches))
+
+    if df_prod is not None and not df_prod.empty and "Batch_ID" in df_prod.columns:
+        dup_b = df_prod[df_prod["Batch_ID"].duplicated(keep=False)]["Batch_ID"].unique()
+        add("Medium", "Production", "Batch_ID appears on more than one production row", len(dup_b), ex(dup_b))
+
+    neg = [k for k, v in (current_stock or {}).items() if float(v) < 0]
+    add("High", "Inventory", "Negative stock balance (issued more than received)", len(neg), ex(sorted(neg)))
+
+    cols = ["Severity", "Area", "Issue", "Count", "Examples"]
+    if not found:
+        return pd.DataFrame(columns=cols)
+    order = {"High": 0, "Medium": 1, "Low": 2}
+    return pd.DataFrame(found, columns=cols).sort_values(by="Severity", key=lambda s: s.map(order)).reset_index(drop=True)
 
 # ============================================================
 # PROFESSIONAL PDF REPORT ENGINE (bed solution BRANDING)
@@ -1544,9 +1868,10 @@ if authenticate():
         ("Command",        [("exec", "📊", "Executive Summary")]),
         ("Operations",     [("prod", "🏭", "Production"), ("issues", "📋", "Material Issues"), ("assets", "🛠️", "Assets & Machinery")]),
         ("Supply Chain",   [("inv", "📦", "Inventory"), ("request", "📝", "Purchase Request"),
-                            ("purch", "🛒", "Purchaser & Approver"), ("sup", "🧾", "Suppliers")]),
-        ("Finance",        [("sales", "💰", "Sales & Income Statement"), ("sup_audit", "💳", "Supplier Audit")]),
-        ("Control & Insight", [("stock_audit", "🧮", "Stock Audit"), ("analytics", "📈", "Advanced Analytics")]),
+                            ("purch", "🛒", "Purchaser & Approver"), ("sup", "🧾", "Suppliers"),
+                            ("planner", "🧠", "Procurement Planner")]),
+        ("Finance",        [("sales", "💰", "Sales & Income Statement"), ("sup_audit", "💳", "Supplier Audit"), ("aging", "⏳", "Payables Aging")]),
+        ("Control & Insight", [("stock_audit", "🧮", "Stock Audit"), ("analytics", "📈", "Advanced Analytics"), ("ctrl", "🛰️", "Control Tower")]),
     ]
     NAV_INDEX = {k: (g, icon, label) for g, items in NAV_GROUPS for k, icon, label in items}
     ALL_TABS = [(k, f"{icon} {label}") for g, items in NAV_GROUPS for k, icon, label in items]
@@ -1575,11 +1900,19 @@ if authenticate():
         )
         b_col1, b_col2 = st.columns(2)
         if b_col1.button("🔄 Refresh", use_container_width=True):
-            st.cache_data.clear()
-            st.rerun()
+            _since = time.time() - st.session_state.get("_last_refresh", 0.0)
+            if _since < 20:
+                st.toast(f"Please wait {int(20 - _since)}s - this protects the Google API quota.")
+            else:
+                st.session_state["_last_refresh"] = time.time()
+                st.cache_data.clear()
+                st.rerun()
         if b_col2.button("🚪 Logout", use_container_width=True):
             del st.session_state.user
             st.rerun()
+        if role == "manager":
+            _n_api = api_calls_last_minute()
+            st.progress(min(1.0, _n_api / _READ_LIMIT_PER_MIN), text=f"🔌 Google API {_n_api}/{_READ_LIMIT_PER_MIN} per min")
 
         # ---- module navigation ----
         st.markdown('<div class="nav-title">MODULES</div>', unsafe_allow_html=True)
@@ -1673,12 +2006,9 @@ if authenticate():
         ]
 
         try:
-            creds = get_google_creds()
-            client = gspread.authorize(creds)
-            sheet = client.open_by_url(url)
-
+            sheet = _get_sheets_global()
             ranges = [f"'{tab}'!A:Z" for tab in tabs]
-            batch_res = sheet.values_batch_get(ranges)
+            batch_res = gs_retry(sheet.values_batch_get, ranges)
             value_ranges = batch_res.get("valueRanges", [])
 
             result = {}
@@ -1711,6 +2041,7 @@ if authenticate():
                         result[tab] = pd.DataFrame()
                 else:
                     result[tab] = pd.DataFrame()
+            result["_synced_at"] = datetime.datetime.now()
             return result
 
         except gspread.exceptions.APIError as e:
@@ -1817,6 +2148,7 @@ if authenticate():
         df_layers["Qty"] = df_layers["Qty"].astype(float)
         df_layers["Unit_Cost"] = df_layers["Unit_Cost"].astype(float)
 
+    _layer_idx = {k: list(v) for k, v in df_layers.groupby("Material_ID").groups.items()} if not df_layers.empty else {}
     batch_costs, current_stock, batch_issue_details = {}, {}, []
     workshop_issues = []
     sister_borrows = []
@@ -1838,7 +2170,7 @@ if authenticate():
             if m_id not in current_stock:
                 current_stock[m_id] = 0.0
             if not df_layers.empty:
-                for i, _ in df_layers[df_layers["Material_ID"] == m_id].iterrows():
+                for i in _layer_idx.get(m_id, ()):
                     avail = float(df_layers.at[i, "Qty"])
                     if avail > 0.0 and qty_needed > 0.0:
                         take = min(avail, qty_needed)
@@ -1899,12 +2231,12 @@ if authenticate():
     # --- MONTHLY OVERHEAD ABSORPTION ---
     df_workshop = pd.DataFrame(workshop_issues) if workshop_issues else pd.DataFrame(columns=["Date", "Cost", "Qty", "Material_ID", "Category", "Employee"])
     if not df_workshop.empty:
-        df_workshop["Eth_Year"] = df_workshop["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
-        df_workshop["Eth_Month"] = df_workshop["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
+        df_workshop["Eth_Year"] = df_workshop["Date"].apply(lambda x: _eth_dict(x)["year"] if pd.notna(x) else 0)
+        df_workshop["Eth_Month"] = df_workshop["Date"].apply(lambda x: _eth_dict(x)["month"] if pd.notna(x) else 0)
 
     if not df_prod.empty:
-        df_prod["Eth_Year"] = df_prod["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
-        df_prod["Eth_Month"] = df_prod["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
+        df_prod["Eth_Year"] = df_prod["Date"].apply(lambda x: _eth_dict(x)["year"] if pd.notna(x) else 0)
+        df_prod["Eth_Month"] = df_prod["Date"].apply(lambda x: _eth_dict(x)["month"] if pd.notna(x) else 0)
 
         if not df_workshop.empty:
             monthly_consumables = df_workshop.groupby(["Eth_Year", "Eth_Month"])["Cost"].sum().reset_index()
@@ -1984,8 +2316,8 @@ if authenticate():
 
     # --- AUDIT DATA PREP ---
     if not df_pur.empty:
-        df_pur["Eth_Year"] = df_pur["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
-        df_pur["Eth_Month"] = df_pur["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
+        df_pur["Eth_Year"] = df_pur["Date"].apply(lambda x: _eth_dict(x)["year"] if pd.notna(x) else 0)
+        df_pur["Eth_Month"] = df_pur["Date"].apply(lambda x: _eth_dict(x)["month"] if pd.notna(x) else 0)
         df_pur["Total_Value"] = df_pur["Qty"] * df_pur["Unit_Cost"]
         df_pur["Credit_Value"] = df_pur.apply(
             lambda r: r["Total_Value"] if normalize_payment_type(r.get("Payment_Type", "")) == "Credit" else 0.0,
@@ -1998,16 +2330,16 @@ if authenticate():
         ])
 
     if not df_pay.empty:
-        df_pay["Eth_Year"] = df_pay["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
-        df_pay["Eth_Month"] = df_pay["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
+        df_pay["Eth_Year"] = df_pay["Date"].apply(lambda x: _eth_dict(x)["year"] if pd.notna(x) else 0)
+        df_pay["Eth_Month"] = df_pay["Date"].apply(lambda x: _eth_dict(x)["month"] if pd.notna(x) else 0)
     else:
         df_pay = pd.DataFrame(columns=["Date", "Supplier_ID", "Amount", "Eth_Year", "Eth_Month"])
 
     all_issues = batch_issue_details + workshop_issues + sister_borrows
     if all_issues:
         df_issues_all = pd.DataFrame(all_issues)
-        df_issues_all["Eth_Year"] = df_issues_all["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
-        df_issues_all["Eth_Month"] = df_issues_all["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
+        df_issues_all["Eth_Year"] = df_issues_all["Date"].apply(lambda x: _eth_dict(x)["year"] if pd.notna(x) else 0)
+        df_issues_all["Eth_Month"] = df_issues_all["Date"].apply(lambda x: _eth_dict(x)["month"] if pd.notna(x) else 0)
     else:
         df_issues_all = pd.DataFrame(columns=["Date", "Batch_ID", "Material_ID", "Category", "Employee", "Qty", "Cost", "Eth_Year", "Eth_Month"])
 
@@ -2512,8 +2844,8 @@ if authenticate():
     if "sales" in tab_map and _active_module == "sales":
         with st.container():
             if not df_sales_filt.empty:
-                df_sales_filt["Eth_Year"] = df_sales_filt["Date"].apply(lambda x: Kenat(x).get_ethiopian()["year"] if pd.notna(x) else 0)
-                df_sales_filt["Eth_Month"] = df_sales_filt["Date"].apply(lambda x: Kenat(x).get_ethiopian()["month"] if pd.notna(x) else 0)
+                df_sales_filt["Eth_Year"] = df_sales_filt["Date"].apply(lambda x: _eth_dict(x)["year"] if pd.notna(x) else 0)
+                df_sales_filt["Eth_Month"] = df_sales_filt["Date"].apply(lambda x: _eth_dict(x)["month"] if pd.notna(x) else 0)
                 monthly = (
                     df_sales_filt.groupby(["Eth_Year", "Eth_Month"])
                     .agg({"Total_Sale_Price": "sum", "COGS": "sum", "Gross_Profit": "sum"})
@@ -2759,9 +3091,7 @@ if authenticate():
 
             emp_choices = []
             try:
-                sh_emp = _get_sheets_global()
-                ws_emp = sh_emp.worksheet("Employees")
-                emp_recs = _get_all_records_robust(ws_emp)
+                emp_recs = read_sheet_records("Employees")
                 emp_choices = sorted({
                     str(r.get("Employee_Name", "")).strip()
                     for r in emp_recs
@@ -2781,8 +3111,8 @@ if authenticate():
             try:
                 asset_ws = _ensure_sheet("Fixed_Assets_Log", _ASSET_HEADERS)
                 dmg_ws = _ensure_sheet("Asset_Damage_Expenses", _DMG_EXP_HEADERS)
-                asset_recs = _get_all_records_robust(asset_ws)
-                dmg_recs = _get_all_records_robust(dmg_ws)
+                asset_recs = read_sheet_records("Fixed_Assets_Log")
+                dmg_recs = read_sheet_records("Asset_Damage_Expenses")
             except Exception as e:
                 st.error(f"Could not load Assets & Machinery sheets: {e}")
 
@@ -2826,6 +3156,7 @@ if authenticate():
                             st.warning(f"⚠️ Registered damage expense of ETB {clean_v:,.2f} for '{a_name.strip()}'.")
                         else:
                             st.success(f"✅ Recorded {a_move} ({clean_q:,.0f}) for '{a_name.strip()}' by {a_emp}.")
+                        read_sheet_records.clear()
                         st.rerun()
                     except Exception as e:
                         st.error(f"Failed to save asset record: {e}")
@@ -3117,7 +3448,7 @@ if authenticate():
 
             try:
                 _req_ws_view = _ensure_sheet("Purchase_Requests", _REQ_HDRS)
-                _req_data = _get_all_records_robust(_req_ws_view)
+                _req_data = read_sheet_records("Purchase_Requests")
                 my_reqs = [r for r in _req_data if str(r.get("Submitted_By", "")).strip() == user_name]
                 if my_reqs:
                     st.markdown("#### 📋 My Sent Requests")
@@ -3328,7 +3659,7 @@ if authenticate():
                         st.success(f"✅ Request {_rid} sent to Purchaser ({len(_rows)} items).")
                         st.session_state.pr_cart = []
                         st.session_state.pop("pr_pdf", None)
-                        load_data.clear()
+                        load_data.clear(); read_sheet_records.clear()
                         st.rerun()
                     except Exception as _e:
                         st.error(f"Submit failed: {_e}")
@@ -3506,7 +3837,7 @@ if authenticate():
                                     _rep_ws.append_rows(_rows, value_input_option="USER_ENTERED")
                                     st.session_state.purch_flash = f"✅ Submitted {len(_rows)} item(s) for approval."
                                     get_purchaser_data.clear()
-                                    load_data.clear()
+                                    load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
                             except Exception as e:
                                 if "429" in str(e):
@@ -3611,7 +3942,7 @@ if authenticate():
                                         rep_ws.update_cells(updates)
 
                                     st.session_state.appr_flash = f"✅ Approved {len(items)} item(s)."
-                                    load_data.clear()
+                                    load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
                                 except Exception as e:
                                     st.error(f"Failed: {e}")
@@ -3639,7 +3970,7 @@ if authenticate():
                                     if updates:
                                         rep_ws.update_cells(updates)
                                     st.session_state.appr_flash = f"❌ Rejected {len(items)} item(s)."
-                                    load_data.clear()
+                                    load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
                                 except Exception as e:
                                     st.error(f"Failed: {e}")
@@ -3894,3 +4225,174 @@ if authenticate():
                         st.success("No positive stock layers on hand.")
                 else:
                     st.info("No inventory layer data available.")
+
+    # =====================================================================
+    # TAB: PROCUREMENT PLANNER (MANAGER) - usage pace + stock -> buy list -> one-click Purchase Requests
+    # =====================================================================
+    if "planner" in tab_map and _active_module == "planner":
+        with st.container():
+            st.markdown("### 🧠 Procurement Planner")
+            st.caption("Turns real usage pace and current FIFO stock into a buy list. Sending is ONE Google write for the whole list.")
+
+            with st.form("planner_params"):
+                _pc1, _pc2, _pc3 = st.columns(3)
+                p_lead = _pc1.number_input("Supplier lead time (days)", min_value=0, max_value=120, value=7)
+                p_cover = _pc2.number_input("Days of usage to buy cover for", min_value=1, max_value=365, value=30)
+                p_window = _pc3.number_input("Usage window to measure pace (days)", min_value=7, max_value=365, value=60)
+                st.form_submit_button("🔁 Recalculate", use_container_width=True)
+
+            _plan = compute_reorder_plan(
+                df_mat, current_stock, pd.DataFrame(all_issues) if all_issues else None,
+                df_pur, df_sup, int(p_lead), int(p_cover), int(p_window)
+            )
+
+            if _plan.empty:
+                st.success("✅ Nothing needs ordering with these settings.")
+            else:
+                _plan = _plan.head(300)  # keeps the browser payload small
+                _k1, _k2, _k3, _k4 = st.columns(4)
+                _k1.metric("Materials to order", f"{len(_plan):,}")
+                _k2.metric("Critical", f"{int((_plan['Priority'] == '1-Critical').sum()):,}")
+                _k3.metric("Est. cash needed", f"ETB {_plan['Est_Cost_ETB'].sum():,.0f}")
+                _k4.metric("Suppliers involved", f"{_plan['Last_Supplier'].replace('', pd.NA).nunique():,}")
+
+                _edit_src = _plan.copy()
+                _edit_src.insert(0, "Order", _edit_src["Priority"].isin(["1-Critical", "2-High"]))
+                _locked = [c for c in _edit_src.columns if c not in ("Order", "Suggested_Qty", "Last_Supplier")]
+                _edited = st.data_editor(
+                    _edit_src, hide_index=True, use_container_width=True, key="planner_editor", disabled=_locked,
+                    column_config={
+                        "Order": st.column_config.CheckboxColumn("Order?"),
+                        "Suggested_Qty": st.column_config.NumberColumn("Qty to order", min_value=0.0, step=1.0, format="%.0f"),
+                        "On_Hand": st.column_config.NumberColumn(format="%.0f"),
+                        "Reorder_Level": st.column_config.NumberColumn(format="%.0f"),
+                        "Daily_Burn": st.column_config.NumberColumn("Daily use", format="%.2f"),
+                        "Days_Left": st.column_config.NumberColumn("Days left", format="%.1f"),
+                        "Last_Unit_Cost": st.column_config.NumberColumn("Last cost", format="%.2f"),
+                        "Est_Cost_ETB": st.column_config.NumberColumn("Est. cost (ETB)", format="%.0f"),
+                    }
+                )
+                _edited["Est_Cost_ETB"] = _edited["Suggested_Qty"] * _edited["Last_Unit_Cost"]
+                _sel = _edited[_edited["Order"] & (_edited["Suggested_Qty"] > 0)]
+                st.caption(f"Selected: **{len(_sel)}** item(s) • ETB **{_sel['Est_Cost_ETB'].sum():,.0f}**. Tick/untick rows and edit quantities before sending.")
+
+                _pa, _pb = st.columns(2)
+                _pa.download_button(
+                    "⬇️ Download plan (CSV)", data=_plan.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="procurement_plan.csv", mime="text/csv", use_container_width=True
+                )
+                if _pb.button(f"📤 Send {len(_sel)} item(s) to Purchase Requests", type="primary",
+                              use_container_width=True, disabled=_sel.empty):
+                    _sig = "|".join(sorted(f"{r.Material_ID}:{r.Suggested_Qty:.0f}" for r in _sel.itertuples()))
+                    _prev = st.session_state.get("_planner_sent", (None, 0.0))
+                    if _prev[0] == _sig and time.time() - _prev[1] < 120:
+                        st.warning("This exact list was just sent. Wait 2 minutes if you really want to send it again.")
+                    else:
+                        try:
+                            _ws = _ensure_sheet("Purchase_Requests", _REQ_HDRS)
+                            _now = datetime.datetime.now()
+                            _rows, _ids = [], []
+                            for _i, (_sup_name, _grp) in enumerate(_sel.groupby("Last_Supplier", dropna=False)):
+                                _rid = f"REQ-{(_now + datetime.timedelta(seconds=_i)).strftime('%Y%m%d%H%M%S')}"
+                                _ids.append(_rid)
+                                for _r in _grp.itertuples():
+                                    _rows.append([
+                                        _rid, _now.strftime("%Y-%m-%d %H:%M:%S"), user_name, str(_sup_name or ""),
+                                        _r.Material_ID, _r.Material_Name, float(_r.Suggested_Qty), float(_r.Last_Unit_Cost),
+                                        "Pending", f"Auto-suggested by Procurement Planner ({int(p_lead)}d lead, {int(p_cover)}d cover)"
+                                    ])
+                            gs_retry(_ws.append_rows, _rows, value_input_option="USER_ENTERED")
+                            st.session_state["_planner_sent"] = (_sig, time.time())
+                            st.cache_data.clear()
+                            st.success(f"✅ Sent {len(_rows)} line(s) as {len(_ids)} request(s): {', '.join(_ids)}")
+                        except Exception as _e:
+                            st.error(f"Could not send: {_e}")
+
+    # =====================================================================
+    # TAB: PAYABLES AGING (MANAGER)
+    # =====================================================================
+    if "aging" in tab_map and _active_module == "aging":
+        with st.container():
+            st.markdown("### ⏳ Supplier Payables Aging")
+            st.caption("Payments are applied to the OLDEST charges first (opening balance, then credit purchases by date). What is left is aged by purchase date.")
+            _ag = compute_ap_aging(df_op_pay, df_pur, df_pay, df_sup)
+            if _ag.empty:
+                st.success("✅ No open supplier balances.")
+            else:
+                _tot = float(_ag["Total_Outstanding"].sum())
+                _old = float(_ag[["61-90", "90+"]].sum().sum())
+                _m1, _m2, _m3, _m4 = st.columns(4)
+                _m1.metric("Total outstanding", f"ETB {_tot:,.0f}")
+                _m2.metric("Older than 60 days", f"ETB {_old:,.0f}", f"{safe_div(_old * 100.0, _tot, 0.0):.0f}% of total", delta_color="inverse")
+                _m3.metric("Suppliers owed", f"{len(_ag):,}")
+                _m4.metric("Oldest open item", f"{int(_ag['Oldest_Open_Days'].max())} days")
+
+                _net = _tot - float(_ag["Advance_Credit"].sum())
+                _ledger = float(sum(supplier_balances.values()))
+                if abs(_net - _ledger) <= 1.0:
+                    st.caption("✅ Reconciles with the Supplier Ledger balance.")
+                else:
+                    st.warning(f"Aging total (ETB {_net:,.2f}) differs from Supplier Ledger (ETB {_ledger:,.2f}). Check payments/purchases with a missing Supplier_ID or date.")
+
+                _bcols = ["Opening_Unaged", "0-30", "31-60", "61-90", "90+"]
+                _fig_ag = px.bar(_ag.head(12), x="Supplier_Name", y=_bcols, barmode="stack",
+                                 title="Open balance by age bucket (top 12 suppliers, ETB)")
+                st.plotly_chart(style_plotly_chart(_fig_ag), use_container_width=True)
+                _fmt = {c: "ETB {:,.0f}" for c in _bcols + ["Total_Outstanding", "Advance_Credit"]}
+                st.dataframe(_ag.drop(columns=["Supplier_ID"]).style.format(_fmt), use_container_width=True, hide_index=True)
+                st.download_button("⬇️ Download aging (CSV)", data=_ag.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name="payables_aging.csv", mime="text/csv")
+
+    # =====================================================================
+    # TAB: CONTROL TOWER (MANAGER) - API budget, data volume vs limits, data-quality audit
+    # =====================================================================
+    if "ctrl" in tab_map and _active_module == "ctrl":
+        with st.container():
+            st.markdown("### 🛰️ Control Tower")
+            st.caption("Watches the two things that break a Streamlit + Google Sheets ERP first: API quota and data growth.")
+
+            _frames = {k: v for k, v in data.items() if isinstance(v, pd.DataFrame)}
+            _rows_by_tab = {k: len(v) for k, v in _frames.items()}
+            _cells = sum(len(v) * max(1, len(v.columns)) for v in _frames.values())
+            _mb = sum(float(v.memory_usage(deep=True).sum()) for v in _frames.values()) / 1e6
+            _used = api_calls_last_minute()
+            _synced = data.get("_synced_at")
+            _age = int((datetime.datetime.now() - _synced).total_seconds()) if isinstance(_synced, datetime.datetime) else None
+
+            _c1, _c2, _c3, _c4 = st.columns(4)
+            _c1.metric("Google calls (last 60s)", f"{_used} / {_READ_LIMIT_PER_MIN}")
+            _c2.metric("Ledger age", f"{_age}s" if _age is not None else "n/a", "auto-refresh every 5 min", delta_color="off")
+            _c3.metric("Loaded rows", f"{sum(_rows_by_tab.values()):,}")
+            _c4.metric("Ledger memory", f"{_mb:,.1f} MB")
+            st.progress(min(1.0, _used / _READ_LIMIT_PER_MIN), text="API budget (shared by every user of this app)")
+
+            _t1, _t2, _t3 = st.tabs(["🧪 Data-quality audit", "📦 Data volume", "📘 Limits & how this app stays inside them"])
+            with _t1:
+                _chk = run_integrity_checks(df_mat, df_sup, df_pur, df_issues, df_pay, df_sales, df_prod, current_stock, missing_batches)
+                if _chk.empty:
+                    st.success("✅ No data-quality problems found.")
+                else:
+                    _view = _chk.copy()
+                    _view["Severity"] = _view["Severity"].map({"High": "🔴 High", "Medium": "🟠 Medium", "Low": "🟡 Low"})
+                    st.warning(f"{len(_chk)} issue type(s) found. Fix the source rows in Google Sheets, then press Refresh.")
+                    st.dataframe(_view, use_container_width=True, hide_index=True)
+                    st.download_button("⬇️ Download audit (CSV)", data=_chk.to_csv(index=False).encode("utf-8-sig"),
+                                       file_name="data_quality_audit.csv", mime="text/csv")
+            with _t2:
+                _vol = pd.DataFrame([{"Tab": k, "Rows": len(v), "Columns": len(v.columns), "Cells": len(v) * len(v.columns)}
+                                     for k, v in _frames.items()]).sort_values("Rows", ascending=False)
+                st.dataframe(_vol, use_container_width=True, hide_index=True)
+                st.progress(min(1.0, _cells / 10_000_000), text=f"{_cells:,} of 10,000,000 cells (Google Sheets per-file cell cap, all tabs of the file count)")
+                if _vol["Rows"].max() > 20000:
+                    st.warning("A tab passed 20,000 rows. Archive closed years into a separate spreadsheet: every refresh reads every row.")
+            with _t3:
+                st.markdown(
+                    "- **Google Sheets API quota** - the default is about 60 read and 60 write requests per minute per user (300 per project). "
+                    "Confirm your own numbers in Google Cloud Console > APIs & Services > Quotas.\n"
+                    "- **One batch read** loads all 10 ledger tabs in a single request, cached for 5 minutes.\n"
+                    "- **Cached form sheets** (Purchase Requests, Assets, Employees) are cached for 45 s and cleared right after a write, instead of being re-read on every click.\n"
+                    "- **Retry with back-off** on 429/500/503, and a 20 s cool-down on the Refresh button.\n"
+                    "- **Writes are batched** (`append_rows`): the Planner sends a whole list in one call.\n"
+                    "- **Streamlit hosting** - free hosting gives each app roughly 1 GB RAM and sleeps idle apps; keep loaded data small (see Data volume) and avoid huge `st.dataframe` payloads (tables here are capped).\n"
+                    "- **Every widget click re-runs the script** - heavy lookups (FIFO layers, Ethiopian dates, logo) are indexed or cached for that reason."
+                )
