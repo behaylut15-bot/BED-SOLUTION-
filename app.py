@@ -477,6 +477,64 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
+# --- VISUAL POLISH LAYER (glass cards, softer depth, smoother motion) ---
+st.markdown("""
+    <style>
+    .stApp {
+        background:
+            radial-gradient(900px 500px at 8% -5%, rgba(74,137,220,.16) 0%, transparent 60%),
+            radial-gradient(700px 420px at 100% 0%, rgba(212,175,55,.10) 0%, transparent 55%),
+            linear-gradient(180deg, #0B0F18 0%, #0A0D14 100%) !important;
+    }
+    .block-container { animation: erpFade .35s ease both; }
+    @keyframes erpFade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+    /* KPI cards */
+    .stMetric {
+        position: relative; overflow: hidden;
+        background: linear-gradient(155deg, rgba(255,255,255,.055) 0%, rgba(255,255,255,.015) 100%) !important;
+        border: 1px solid rgba(255,255,255,.09) !important;
+        border-radius: 16px !important;
+        box-shadow: 0 8px 26px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.06) !important;
+        backdrop-filter: blur(8px);
+        transition: transform .18s ease, border-color .18s ease, box-shadow .18s ease;
+    }
+    .stMetric::before {
+        content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+        background: linear-gradient(180deg, #F3D26A, #D4AF37 55%, rgba(212,175,55,.15));
+    }
+    .stMetric:hover { transform: translateY(-2px) !important; border-color: rgba(212,175,55,.45) !important;
+                      box-shadow: 0 14px 32px rgba(0,0,0,.45) !important; }
+    .stMetric [data-testid="stMetricLabel"] p { font-size: 11.5px !important; letter-spacing: 1.3px; text-transform: uppercase;
+                      color: #8FA0BD !important; font-weight: 700 !important; }
+    .stMetric [data-testid="stMetricValue"] { font-family: 'Plus Jakarta Sans','Inter',sans-serif; font-weight: 800 !important;
+                      color: #F8FAFC !important; letter-spacing: -.01em; }
+
+    /* top bar */
+    .erp-topbar { border-radius: 16px !important; border: 1px solid rgba(212,175,55,.22) !important; border-left: 4px solid #D4AF37 !important;
+                  box-shadow: 0 10px 30px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.05) !important; }
+    .erp-chip { backdrop-filter: blur(6px); }
+
+    /* tables, expanders, inputs */
+    div[data-testid="stDataFrame"] { border-radius: 14px; overflow: hidden; border: 1px solid rgba(255,255,255,.08); }
+    div[data-testid="stExpander"] { border: 1px solid rgba(255,255,255,.08) !important; border-radius: 14px !important;
+                      background: rgba(255,255,255,.025); overflow: hidden; }
+    div[data-testid="stExpander"] summary:hover { background: rgba(212,175,55,.07); }
+    div[data-testid="stPlotlyChart"] { background: rgba(255,255,255,.02); border: 1px solid rgba(255,255,255,.07);
+                      border-radius: 16px; padding: 6px 6px 0; }
+    .stButton > button, .stDownloadButton > button { transition: transform .15s ease, filter .15s ease, box-shadow .15s ease; }
+    .stButton > button:hover, .stDownloadButton > button:hover { transform: translateY(-1px); box-shadow: 0 6px 16px rgba(0,0,0,.35); }
+    .stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] { box-shadow: 0 6px 18px rgba(212,175,55,.25); }
+    .stTextInput input, .stNumberInput input, .stDateInput input, div[data-baseweb="select"] > div {
+        background: rgba(255,255,255,.04) !important; border: 1px solid rgba(255,255,255,.12) !important; }
+    .stTextInput input:focus, .stNumberInput input:focus { border-color: #D4AF37 !important; box-shadow: 0 0 0 3px rgba(212,175,55,.18) !important; }
+    div[data-testid="stProgress"] > div > div > div { background: linear-gradient(90deg, #4A89DC, #D4AF37) !important; border-radius: 99px; }
+    [data-testid="stMain"] h3 { border-left: 4px solid #D4AF37 !important; background: linear-gradient(90deg, rgba(212,175,55,.10), transparent 60%);
+                      padding: 6px 12px !important; border-radius: 0 10px 10px 0; }
+    .info-box, .warn-box, .health-ok { border-radius: 14px !important; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+    </style>
+""", unsafe_allow_html=True)
+
 # --- HELPERS ---
 @st.cache_resource(show_spinner=False)
 def _eth_store():
@@ -599,12 +657,16 @@ def style_plotly_chart(fig, height=360):
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(16, 22, 34, 0.55)",
         font=dict(family="Inter, sans-serif", color="#E2E8F0", size=12),
+        colorway=["#D4AF37", "#4A89DC", "#2DD4BF", "#A78BFA", "#F472B6", "#FB923C"],
+        hoverlabel=dict(bgcolor="#101828", bordercolor="#D4AF37", font=dict(family="Inter, sans-serif", color="#F8FAFC")),
+        bargap=0.28,
         height=height,
         margin=dict(l=16, r=16, t=42, b=16),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
     )
     fig.update_xaxes(showgrid=False, linecolor="rgba(255,255,255,0.12)")
-    fig.update_yaxes(gridcolor="rgba(255,255,255,0.08)", linecolor="rgba(255,255,255,0.12)")
+    fig.update_yaxes(gridcolor="rgba(255,255,255,0.08)", linecolor="rgba(255,255,255,0.12)", zeroline=False)
+    fig.update_traces(marker_line_width=0, selector=dict(type="bar"))
     return fig
 
 def get_google_creds():
@@ -2162,7 +2224,7 @@ if authenticate():
                 "Qty": float(row["Qty"]), "Unit_Cost": float(row["Unit_Cost"])
             })
 
-    df_layers = pd.DataFrame(layers).sort_values(by="Date") if layers else pd.DataFrame(columns=["Date", "Material_ID", "Qty", "Unit_Cost"])
+    df_layers = pd.DataFrame(layers).sort_values(by="Date", kind="mergesort", na_position="first") if layers else pd.DataFrame(columns=["Date", "Material_ID", "Qty", "Unit_Cost"])
     if not df_layers.empty:
         df_layers["Qty"] = df_layers["Qty"].astype(float)
         df_layers["Unit_Cost"] = df_layers["Unit_Cost"].astype(float)
@@ -2179,7 +2241,7 @@ if authenticate():
                 current_stock[m_key] = current_stock.get(m_key, 0.0) + float(layer["Qty"])
 
     if not df_issues.empty:
-        df_issues = df_issues.sort_values(by="Date")
+        df_issues = df_issues.sort_values(by="Date", kind="mergesort")
         for _, issue in df_issues.iterrows():
             m_id = issue["Material_ID"]
             qty_needed = float(issue["Qty"])
@@ -2233,7 +2295,13 @@ if authenticate():
     if not df_prod.empty:
         df_prod["Batch_ID"] = df_prod["Batch_ID"].astype(str).str.strip().str.upper()
         df_prod["Qty_Produced"] = clean_numeric_col(df_prod.get("Qty_Produced"), 0.0)
-        df_prod["Direct_Mat_Cost"] = df_prod["Batch_ID"].map(lambda x: batch_costs.get(x, 0.0))
+        # A batch can have several production rows. Split its material cost by quantity share
+        # (the old code copied the FULL batch cost onto every row, so it was counted again and again).
+        _b_total_cost = df_prod["Batch_ID"].map(lambda x: batch_costs.get(x, 0.0)).astype(float)
+        _b_total_qty = df_prod.groupby("Batch_ID")["Qty_Produced"].transform("sum").astype(float)
+        _b_rows = df_prod.groupby("Batch_ID")["Batch_ID"].transform("count").astype(float)
+        _share = (df_prod["Qty_Produced"] / _b_total_qty.where(_b_total_qty > 0)).fillna(1.0 / _b_rows)
+        df_prod["Direct_Mat_Cost"] = _b_total_cost * _share
         df_prod["Direct_Unit_Cost"] = df_prod.apply(
             lambda r: safe_div(r["Direct_Mat_Cost"], r["Qty_Produced"], 0.0), axis=1
         )
@@ -2283,6 +2351,16 @@ if authenticate():
             lambda r: safe_div(r["Total_True_Cost"], r["Qty_Produced"], 0.0), axis=1
         )
 
+    # --- BATCH-LEVEL UNIT COSTS (weighted over every production row of the batch) ---
+    batch_unit_true, batch_unit_direct, batch_unit_oh = {}, {}, {}
+    if not df_prod.empty and "Total_True_Cost" in df_prod.columns:
+        _bg = df_prod.groupby("Batch_ID").agg(Q=("Qty_Produced", "sum"), D=("Direct_Mat_Cost", "sum"),
+                                              O=("Absorbed_Overhead_Cost", "sum"), T=("Total_True_Cost", "sum"))
+        for _b, _r in _bg.iterrows():
+            batch_unit_true[_b] = safe_div(_r["T"], _r["Q"], 0.0)
+            batch_unit_direct[_b] = safe_div(_r["D"], _r["Q"], 0.0)
+            batch_unit_oh[_b] = safe_div(_r["O"], _r["Q"], 0.0)
+
     # --- OPTIMIZED SALES & COGS LOOKUP ---
     missing_batches = []
     if not df_sales.empty:
@@ -2292,7 +2370,7 @@ if authenticate():
 
         if not df_prod.empty:
             prod_dedup = df_prod.drop_duplicates(subset=["Batch_ID"], keep="last")
-            true_unit_cost_map = dict(zip(prod_dedup["Batch_ID"], prod_dedup["True_Unit_Cost"]))
+            true_unit_cost_map = batch_unit_true
             model_name_map = dict(zip(prod_dedup["Batch_ID"], prod_dedup["Model_Name"]))
             df_sales["True_Unit_Cost"] = df_sales["Batch_ID"].map(true_unit_cost_map)
             df_sales["Model_Name"] = df_sales["Batch_ID"].map(model_name_map).fillna(df_sales["Batch_ID"])
@@ -2549,7 +2627,7 @@ if authenticate():
                             c_total.metric("Total Batch Cost", f"ETB {total_b_cost:,.2f}")
 
                             model_n = b_slice["Model_Name"].values[0] if not b_slice.empty else "Unknown"
-                            qty_p = b_slice["Qty_Produced"].values[0] if not b_slice.empty else 0
+                            qty_p = b_slice["Qty_Produced"].sum() if not b_slice.empty else 0
 
                             batch_pdf_bytes = generate_batch_pdf(selected_batch, model_n, qty_p, total_b_cost, direct_cost, batch_overhead, df_selected)
                             st.download_button(
@@ -2882,9 +2960,8 @@ if authenticate():
                         df_m_calc = df_m.copy()
 
                         if not df_prod.empty:
-                            p_dedup = df_prod.drop_duplicates(subset=["Batch_ID"], keep="last")
-                            dir_unit_cost_map = dict(zip(p_dedup["Batch_ID"], p_dedup["Direct_Unit_Cost"]))
-                            oh_unit_cost_map = dict(zip(p_dedup["Batch_ID"], p_dedup["Overhead_Per_Unit"]))
+                            dir_unit_cost_map = batch_unit_direct
+                            oh_unit_cost_map = batch_unit_oh
                         else:
                             dir_unit_cost_map, oh_unit_cost_map = {}, {}
 
