@@ -4058,7 +4058,7 @@ if authenticate():
                                 else:
                                     _rep_ws.append_rows(_rows, value_input_option="USER_ENTERED")
                                     tg_purchase("🛒 Purchase waiting for approval",
-                                                [(x[6], x[7], x[9]) for x in _rows],
+                                                [(f"{x[6]} ({x[4]})", x[7], x[9]) for x in _rows],
                                                 ["Supplier: " + ", ".join(sorted({str(x[3]) for x in _rows})),
                                                  f"By: {user_name}"])
                                     st.session_state.purch_flash = f"✅ Submitted {len(_rows)} item(s) for approval."
