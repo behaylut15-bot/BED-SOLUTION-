@@ -18,6 +18,43 @@ import threading
 LOGO_REMOVE_BG = True   # True = auto-remove a solid logo background (cleaner on dark UI). False = show logo exactly as the file.
 
 # --- LOGO SUPPORT: put logo.png (or logo.jpg / logo.jpeg) in the same folder as this app ---
+def fq(x):
+    """Quantity as entered: 1.5 stays 1.5, 2 stays 2."""
+    try:
+        v = round(float(x), 4)
+    except (TypeError, ValueError):
+        return str(x)
+    if v != v:
+        return "0"
+    t = f"{v:,.4f}".rstrip("0").rstrip(".")
+    return "0" if t == "-0" else t
+
+
+# The Sheet may DISPLAY 1.5 as "2" (0-decimal cell format), so numeric columns are read unformatted.
+EXACT_PARAMS = {"valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "FORMATTED_STRING"}
+NUMERIC_HINTS = ("qty", "quantity", "stock", "level", "cost", "price", "amount")
+
+
+def merge_exact(shown, exact):
+    """Keep the displayed text, but take the true stored number in numeric columns."""
+    if not shown:
+        return shown
+    cols = [i for i, h in enumerate(shown[0]) if any(k in str(h).lower() for k in NUMERIC_HINTS)]
+    out = [list(r) for r in shown]
+    for r, true_row in zip(out[1:], exact[1:]):
+        for i in cols:
+            if i < len(r) and i < len(true_row) and type(true_row[i]) in (int, float):
+                r[i] = str(true_row[i])
+    return out
+
+
+def exact_values(ws):
+    shown = ws.get_all_values()
+    exact = ws.get_all_values(value_render_option="UNFORMATTED_VALUE",
+                              date_time_render_option="FORMATTED_STRING")
+    return merge_exact(shown, exact)
+
+
 def find_logo_path():
     here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     for folder in (here, os.getcwd()):
@@ -761,7 +798,7 @@ def _ensure_sheet(ws_name, headers):
 @st.cache_data(ttl=45, show_spinner=False)
 def read_sheet_records(ws_name):
     """Cached read of one worksheet as a list of dicts. Raises on API failure so callers can show it."""
-    all_vals = gs_retry(_worksheet(ws_name).get_all_values)
+    all_vals = gs_retry(exact_values, _worksheet(ws_name))
     if not all_vals or len(all_vals) < 2:
         return []
     headers = [str(h).strip() for h in all_vals[0]]
@@ -777,7 +814,7 @@ def read_sheet_records(ws_name):
 
 def _get_all_records_robust(ws):
     try:
-        all_vals = ws.get_all_values()
+        all_vals = exact_values(ws)
         if not all_vals or len(all_vals) < 2:
             return []
         headers = [str(h).strip() for h in all_vals[0]]
@@ -1374,8 +1411,8 @@ def generate_stock_audit_pdf(month_label, per_mat_df, sig_stock_keeper, sig_mana
             for i, r in enumerate(grp.itertuples()):
                 if pdf.get_y() + 5 > limit:
                     pdf.add_page(); head_row(dh, dw, fs=6)
-                data_row([r.Material_Name, f"{r.Open_Qty:,.0f}", money(r.Open_Val), f"{r.In_Qty:,.0f}", money(r.In_Val),
-                          f"{r.Out_Qty:,.0f}", money(r.Out_Val), f"{r.Close_Qty:,.0f}", money(r.Close_Val), ""],
+                data_row([r.Material_Name, f"{fq(r.Open_Qty)}", money(r.Open_Val), f"{fq(r.In_Qty)}", money(r.In_Val),
+                          f"{fq(r.Out_Qty)}", money(r.Out_Val), f"{fq(r.Close_Qty)}", money(r.Close_Val), ""],
                          dw, LIGHT if i % 2 == 0 else WHITE, fs=5.8, boxed_last=True)
             if pdf.get_y() + 5 > limit:
                 pdf.add_page(); head_row(dh, dw, fs=6)
@@ -1515,7 +1552,7 @@ def generate_batch_pdf(batch_id, model_name, qty, total_cost, direct_cost, overh
             cat_rows.append([
                 str(cr["Category"]),
                 f"{int(cr['Items']):,}",
-                f"{float(cr['Total_Qty']):,.0f}",
+                f"{fq(float(cr['Total_Qty']))}",
                 f"{float(cr['Total_Cost']):,.2f}",
                 f"{share_pct:.1f}%"
             ])
@@ -1534,7 +1571,7 @@ def generate_batch_pdf(batch_id, model_name, qty, total_cost, direct_cost, overh
                 str(to_ethiopian(r["Date"])),
                 cat_label,
                 str(r.get("Material_Name", r["Material_ID"])),
-                f"{float(r['Qty']):,.0f}",
+                f"{fq(float(r['Qty']))}",
                 f"{float(r['Cost']):,.2f}"
             ])
     _draw_table(pdf, f_name, mat_headers, mat_rows, font_size=7.5)
@@ -1573,7 +1610,7 @@ def generate_workshop_overhead_pdf(month_label, total_consumable, total_produced
             cat_rows.append([
                 str(r["Category"]),
                 f"{int(r['Issues_Count']):,}",
-                f"{float(r['Total_Qty']):,.0f}",
+                f"{fq(float(r['Total_Qty']))}",
                 f"{float(r['Total_Cost']):,.2f}",
                 f"{float(r['Share_%']):.1f}%"
             ])
@@ -1592,7 +1629,7 @@ def generate_workshop_overhead_pdf(month_label, total_consumable, total_produced
                 str(r.get("Category", "Uncategorized")),
                 str(r.get("Material_ID", "")),
                 str(r.get("Material_Name", r.get("Material_ID", ""))),
-                f"{float(r['Qty']):,.0f}",
+                f"{fq(float(r['Qty']))}",
                 f"{float(r['Cost']):,.2f}"
             ])
     _draw_table(pdf, f_name, det_headers, det_rows, font_size=7)
@@ -1754,7 +1791,7 @@ def generate_purchase_report_pdf(batch_id, report_df, purchaser_name, notes=""):
         uc_val = pd.to_numeric(str(r.get("Unit_Cost", 0)).replace(",", ""), errors="coerce")
         tot_val = pd.to_numeric(str(r.get("Total", 0)).replace(",", ""), errors="coerce")
 
-        qty_str = f"{qty_val:,.0f}" if pd.notna(qty_val) else "0"
+        qty_str = f"{fq(qty_val)}" if pd.notna(qty_val) else "0"
         uc_str = f"{uc_val:,.2f}" if pd.notna(uc_val) else "0.00"
         tot_str = f"{tot_val:,.2f}" if pd.notna(tot_val) else "0.00"
 
@@ -1793,7 +1830,7 @@ def generate_material_issues_pdf(filter_summary, total_events, total_qty, total_
     pdf.cell(0, 5, "ISSUES SUMMARY", align="L")
     pdf.set_font(f_name, "", 8.5); pdf.set_text_color(*DARK)
     pdf.set_xy(18, info_y + 11)
-    pdf.cell(0, 5, f"Total Issues: {int(total_events):,}   |   Total Qty: {float(total_qty):,.0f}   |   Total FIFO Cost: ETB {float(total_cost):,.2f}", align="L")
+    pdf.cell(0, 5, f"Total Issues: {int(total_events):,}   |   Total Qty: {fq(float(total_qty))}   |   Total FIFO Cost: ETB {float(total_cost):,.2f}", align="L")
 
     pdf.set_y(info_y + 24)
     pdf.set_font(f_name, "B", 10); pdf.set_text_color(*NAVY)
@@ -1807,7 +1844,7 @@ def generate_material_issues_pdf(filter_summary, total_events, total_qty, total_
                 str(r.get("Material_Name", "")),
                 str(r.get("Category", "")),
                 f"{int(r.get('Issue_Count', 0)):,}",
-                f"{float(r.get('Total_Qty_Issued', 0)):,.0f}",
+                f"{fq(float(r.get('Total_Qty_Issued', 0)))}",
                 f"{float(r.get('Total_FIFO_Cost', 0)):,.2f}",
                 f"{float(r.get('Cost_Share_%', 0)):.1f}%"
             ])
@@ -1827,7 +1864,7 @@ def generate_material_issues_pdf(filter_summary, total_events, total_qty, total_
                 str(r.get("Material_Name", "")),
                 str(r.get("Employee", "Unassigned")),
                 str(r.get("Destination", "")),
-                f"{float(r.get('Qty', 0)):,.0f}",
+                f"{fq(float(r.get('Qty', 0)))}",
                 f"{float(r.get('Cost', 0)):,.2f}"
             ])
     _draw_table(pdf, f_name, iss_headers, iss_rows, font_size=6)
@@ -2130,10 +2167,12 @@ if authenticate():
             ranges = [f"'{tab}'!A:Z" for tab in tabs]
             batch_res = gs_retry(sheet.values_batch_get, ranges)
             value_ranges = batch_res.get("valueRanges", [])
+            exact_res = gs_retry(sheet.values_batch_get, ranges, params=EXACT_PARAMS)
+            exact_ranges = exact_res.get("valueRanges", [])
 
             result = {}
-            for tab, vr in zip(tabs, value_ranges):
-                raw = vr.get("values", [])
+            for tab, vr, exact_vr in zip(tabs, value_ranges, exact_ranges):
+                raw = merge_exact(vr.get("values", []), exact_vr.get("values", []))
                 if len(raw) > 1:
                     raw_headers = [str(h).strip() for h in raw[0]]
                     valid_cols = [(idx, h) for idx, h in enumerate(raw_headers) if h != ""]
@@ -2581,7 +2620,7 @@ if authenticate():
                     st.info(f"ℹ️ Note: Batches {', '.join(zero_cost_batches)} have ETB 0 direct material cost. Make sure materials are issued with the matching Batch_ID in Material_Issues.")
 
                 c1, c2, c3 = st.columns(3)
-                c1.metric("Total Units Produced", f"{df_prod_filt['Qty_Produced'].sum():,.0f}")
+                c1.metric("Total Units Produced", f"{fq(df_prod_filt['Qty_Produced'].sum())}")
                 c2.metric("Direct Material Cost", f"ETB {df_prod_filt['Direct_Mat_Cost'].sum():,.2f}")
                 c3.metric("Absorbed Workshop Overhead", f"ETB {df_prod_filt['Absorbed_Overhead_Cost'].sum():,.2f}")
 
@@ -2593,7 +2632,7 @@ if authenticate():
                         "Status", "Direct_Mat_Cost", "Absorbed_Overhead_Cost",
                         "Total_True_Cost", "True_Unit_Cost"
                     ]].style.format({
-                        "Qty_Produced": "{:,.0f}",
+                        "Qty_Produced": fq,
                         "Direct_Mat_Cost": "ETB {:,.2f}",
                         "Absorbed_Overhead_Cost": "ETB {:,.2f}",
                         "Total_True_Cost": "ETB {:,.2f}",
@@ -2637,8 +2676,8 @@ if authenticate():
                             )
                             st.dataframe(
                                 df_batch_cat.style.format({
-                                    "Items_Issued": "{:,.0f}",
-                                    "Total_Qty": "{:,.0f}",
+                                    "Items_Issued": fq,
+                                    "Total_Qty": fq,
                                     "Total_Cost": "ETB {:,.2f}",
                                     "Share_%": "{:.1f}%"
                                 }),
@@ -2649,7 +2688,7 @@ if authenticate():
                             st.markdown(f"**📋 Detailed Material Issues — Batch {selected_batch}**")
                             st.dataframe(
                                 df_selected[["Date (EC)", "Category", "Material_Name", "Qty", "Cost"]].style.format({
-                                    "Qty": "{:,.0f}", "Cost": "ETB {:,.2f}"
+                                    "Qty": fq, "Cost": "ETB {:,.2f}"
                                 }),
                                 use_container_width=True,
                                 hide_index=True
@@ -2785,7 +2824,7 @@ if authenticate():
 
                     m1, m2, m3, m4, m5 = st.columns(5)
                     m1.metric("Individual Issues", f"{tot_iss_events:,}")
-                    m2.metric("Total Qty Issued", f"{tot_iss_qty:,.0f}")
+                    m2.metric("Total Qty Issued", f"{fq(tot_iss_qty)}")
                     m3.metric("Own Ops FIFO Cost", f"ETB {ops_iss_cost:,.2f}")
                     m4.metric("Sister Borrow (LIQ/SOFABET)", f"ETB {sister_iss_cost:,.2f}")
                     m5.metric("Batch vs. Workshop", f"{safe_div(batch_iss_cost*100, ops_iss_cost, 0):.0f}% / {safe_div(ws_iss_cost*100, ops_iss_cost, 0):.0f}%")
@@ -2793,7 +2832,7 @@ if authenticate():
                     # --- 1. ONE-BY-ONE ISSUE INSPECTOR ---
                     st.markdown("#### 🔎 One-by-One Issue Inspector")
                     issue_labels = [
-                        f"#{int(r['Issue_Seq'])} | {r['Date (EC)']} | {r['Material_Name']} | {r['Employee_Display']} | {float(r['Qty']):,.0f} units | {r['Destination']} | ETB {float(r['Cost']):,.2f}"
+                        f"#{int(r['Issue_Seq'])} | {r['Date (EC)']} | {r['Material_Name']} | {r['Employee_Display']} | {fq(float(r['Qty']))} units | {r['Destination']} | ETB {float(r['Cost']):,.2f}"
                         for _, r in df_iss_view.iterrows()
                     ]
                     picked_idx = st.selectbox(
@@ -2812,7 +2851,7 @@ if authenticate():
                         <b>Date (EC):</b> {picked_row['Date (EC)']} &nbsp;|&nbsp;
                         <b>Employee:</b> {picked_row['Employee_Display']} &nbsp;|&nbsp;
                         <b>Destination:</b> {picked_row['Destination']}<br>
-                        <b>Issued Qty:</b> {float(picked_row['Qty']):,.0f} ({mat_share_this_issue:.1f}% of this material's total issued qty) &nbsp;|&nbsp;
+                        <b>Issued Qty:</b> {fq(float(picked_row['Qty']))} ({mat_share_this_issue:.1f}% of this material's total issued qty) &nbsp;|&nbsp;
                         <b>FIFO Cost:</b> ETB {float(picked_row['Cost']):,.2f} (Avg ETB {float(picked_row['Unit_FIFO_Cost']):,.2f}/unit) &nbsp;|&nbsp;
                         <b>Share of Filtered Cost:</b> {float(picked_row['Cost_Share_%']):.1f}%
                     </div>
@@ -2827,7 +2866,7 @@ if authenticate():
                             "Unit_FIFO_Cost", "Cost", "Cost_Share_%"
                         ]].rename(columns={"Employee_Display": "Employee"}).style.format({
                             "Issue_Seq": "#{:d}",
-                            "Qty": "{:,.0f}",
+                            "Qty": fq,
                             "Unit_FIFO_Cost": "ETB {:,.2f}",
                             "Cost": "ETB {:,.2f}",
                             "Cost_Share_%": "{:.1f}%"
@@ -2916,7 +2955,7 @@ if authenticate():
                             st.dataframe(
                                 sb_sum.style.format({
                                     "Borrow_Count": "{:,.0f}",
-                                    "Total_Qty_Borrowed": "{:,.0f}",
+                                    "Total_Qty_Borrowed": fq,
                                     "Receivable_Value_ETB": "ETB {:,.2f}"
                                 }),
                                 use_container_width=True,
@@ -2926,7 +2965,7 @@ if authenticate():
                             st.markdown("**Itemized Intercompany Borrow Log:**")
                             st.dataframe(
                                 df_sb[["Date (EC)", "Sister_Company", "Material_ID", "Material_Name", "Category", "Qty", "Cost"]].style.format({
-                                    "Qty": "{:,.0f}",
+                                    "Qty": fq,
                                     "Cost": "ETB {:,.2f}"
                                 }),
                                 use_container_width=True,
@@ -2941,7 +2980,7 @@ if authenticate():
                             "Total_FIFO_Cost", "Cost_Share_%"
                         ]].style.format({
                             "Issue_Count": "{:,.0f}",
-                            "Total_Qty_Issued": "{:,.0f}",
+                            "Total_Qty_Issued": fq,
                             "Avg_Qty_Per_Issue": "{:,.1f}",
                             "Total_FIFO_Cost": "ETB {:,.2f}",
                             "Cost_Share_%": "{:.1f}%"
@@ -3063,7 +3102,7 @@ if authenticate():
                                     st.dataframe(
                                         df_ws_cat.style.format({
                                             "Issues_Count": "{:,.0f}",
-                                            "Total_Qty": "{:,.0f}",
+                                            "Total_Qty": fq,
                                             "Total_Cost": "ETB {:,.2f}",
                                             "Share_%": "{:.1f}%"
                                         }),
@@ -3074,7 +3113,7 @@ if authenticate():
                                     st.markdown("**📋 Detailed Workshop Consumable Items**")
                                     st.dataframe(
                                         df_ws_month[["Category", "Material_ID", "Material_Name", "Qty", "Cost"]].style.format({
-                                            "Qty": "{:,.0f}", "Cost": "ETB {:,.2f}"
+                                            "Qty": fq, "Cost": "ETB {:,.2f}"
                                         }),
                                         use_container_width=True,
                                         hide_index=True
@@ -3124,7 +3163,7 @@ if authenticate():
                         )
                         st.dataframe(
                             model_summary[["Model_Name", "Qty_Sold", "Revenue", "COGS", "Profit", "Margin %"]].style.format({
-                                "Qty_Sold": "{:,.0f}", "Revenue": "ETB {:,.2f}", "COGS": "ETB {:,.2f}",
+                                "Qty_Sold": fq, "Revenue": "ETB {:,.2f}", "COGS": "ETB {:,.2f}",
                                 "Profit": "ETB {:,.2f}", "Margin %": "{:.1f}%"
                             }),
                             use_container_width=True,
@@ -3137,7 +3176,7 @@ if authenticate():
                                 "Date (EC)", "Client_Name", "Model_Name", "Qty_Sold",
                                 "Total_Sale_Price", "Direct_Unit_Cost", "Overhead_Unit_Cost", "COGS", "Gross_Profit"
                             ]].style.format({
-                                "Qty_Sold": "{:,.0f}", "Total_Sale_Price": "ETB {:,.2f}",
+                                "Qty_Sold": fq, "Total_Sale_Price": "ETB {:,.2f}",
                                 "Direct_Unit_Cost": "ETB {:,.2f}", "Overhead_Unit_Cost": "ETB {:,.2f}",
                                 "COGS": "ETB {:,.2f}", "Gross_Profit": "ETB {:,.2f}"
                             }),
@@ -3147,7 +3186,7 @@ if authenticate():
 
                         model_df_for_pdf = pd.DataFrame({
                             "Model": model_summary["Model_Name"],
-                            "Qty": model_summary["Qty_Sold"].apply(lambda x: f"{x:,.0f}"),
+                            "Qty": model_summary["Qty_Sold"].apply(fq),
                             "Revenue (ETB)": model_summary["Revenue"].apply(lambda x: f"{x:,.2f}"),
                             "COGS (ETB)": model_summary["COGS"].apply(lambda x: f"{x:,.2f}"),
                             "Profit (ETB)": model_summary["Profit"].apply(lambda x: f"{x:,.2f}"),
@@ -3157,7 +3196,7 @@ if authenticate():
                             "Date (EC)": df_m_calc["Date (EC)"],
                             "Client": df_m_calc["Client_Name"],
                             "Model": df_m_calc["Model_Name"],
-                            "Qty": df_m_calc["Qty_Sold"].apply(lambda x: f"{x:,.0f}"),
+                            "Qty": df_m_calc["Qty_Sold"].apply(fq),
                             "Revenue": df_m_calc["Total_Sale_Price"].apply(lambda x: f"{x:,.2f}"),
                             "COGS": df_m_calc["COGS"].apply(lambda x: f"{x:,.2f}"),
                             "Profit": df_m_calc["Gross_Profit"].apply(lambda x: f"{x:,.2f}")
@@ -3196,7 +3235,7 @@ if authenticate():
                     ]
                     df_raw = pd.DataFrame(raw_data).sort_values(by="Material_Name")
                     st.dataframe(
-                        df_raw.style.format({"Qty_In_Stock": "{:,.0f}"}).map(color_negative_red, subset=["Qty_In_Stock"]),
+                        df_raw.style.format({"Qty_In_Stock": fq}).map(color_negative_red, subset=["Qty_In_Stock"]),
                         use_container_width=True,
                         hide_index=True
                     )
@@ -3210,7 +3249,7 @@ if authenticate():
                     inv["Remaining_Qty"] = inv["Qty_Produced"] - inv["Qty_Sold"]
                     st.dataframe(
                         inv[["Model_Name", "Qty_Produced", "Qty_Sold", "Remaining_Qty"]].style.format({
-                            "Qty_Produced": "{:,.0f}", "Qty_Sold": "{:,.0f}", "Remaining_Qty": "{:,.0f}"
+                            "Qty_Produced": fq, "Qty_Sold": fq, "Remaining_Qty": fq
                         }),
                         use_container_width=True,
                         hide_index=True
@@ -3370,7 +3409,7 @@ if authenticate():
                             ], value_input_option="USER_ENTERED")
                             st.warning(f"⚠️ Registered damage expense of ETB {clean_v:,.2f} for '{a_name.strip()}'.")
                         else:
-                            st.success(f"✅ Recorded {a_move} ({clean_q:,.0f}) for '{a_name.strip()}' by {a_emp}.")
+                            st.success(f"✅ Recorded {a_move} ({fq(clean_q)}) for '{a_name.strip()}' by {a_emp}.")
                         read_sheet_records.clear()
                         st.rerun()
                     except Exception as e:
@@ -3521,7 +3560,7 @@ if authenticate():
                     st.dataframe(
                         df_show[["Category", "Material_Name", "Open_Qty", "Open_Val", "In_Qty", "In_Val", "Out_Qty", "Out_Val", "Close_Qty", "Close_Val"]]
                         .style.format({
-                            "Open_Qty": "{:,.0f}", "In_Qty": "{:,.0f}", "Out_Qty": "{:,.0f}", "Close_Qty": "{:,.0f}",
+                            "Open_Qty": fq, "In_Qty": fq, "Out_Qty": fq, "Close_Qty": fq,
                             "Open_Val": "{:,.2f}", "In_Val": "{:,.2f}", "Out_Val": "{:,.2f}", "Close_Val": "{:,.2f}"
                         })
                         .map(color_negative_red, subset=["Close_Qty", "Close_Val"]),
@@ -3771,8 +3810,8 @@ if authenticate():
                     column_config={
                         "Select": st.column_config.CheckboxColumn("Select", default=False),
                         "Material": st.column_config.TextColumn("Material", disabled=True, width="large"),
-                        "Current Stock": st.column_config.NumberColumn("Stock", disabled=True, format="%.0f"),
-                        "Qty to Request": st.column_config.NumberColumn("Request Qty", min_value=1, step=1, default=1),
+                        "Current Stock": st.column_config.NumberColumn("Stock", disabled=True),
+                        "Qty to Request": st.column_config.NumberColumn("Request Qty", min_value=0.01, step=0.01, default=1.0),
                     },
                     hide_index=True,
                     use_container_width=True,
@@ -3786,7 +3825,7 @@ if authenticate():
                         if row["Select"]:
                             m_id = df_mat_filtered.iloc[idx]["Material_ID"]
                             m_name = row["Material"]
-                            qty = int(row["Qty to Request"])
+                            qty = float(row["Qty to Request"])
                             est_cost = float(unit_cost_lookup.get(m_id, 0.0))
 
                             existing = next((item for item in st.session_state.pr_cart if item["Material_ID"] == m_id), None)
@@ -3815,7 +3854,7 @@ if authenticate():
                 df_cart = pd.DataFrame(st.session_state.pr_cart)
                 st.dataframe(
                     df_cart[["Material_Name", "Qty", "Unit_Cost", "Total_Cost"]].style.format({
-                        "Qty": "{:,.0f}", "Unit_Cost": "ETB {:,.2f}", "Total_Cost": "ETB {:,.2f}"
+                        "Qty": fq, "Unit_Cost": "ETB {:,.2f}", "Total_Cost": "ETB {:,.2f}"
                     }),
                     use_container_width=True,
                     hide_index=True
@@ -3993,7 +4032,7 @@ if authenticate():
                                 st.markdown(f"""
                                 <div class="purchaser-card">
                                     <b>📦 {m_name}</b><br>
-                                    <span style="font-size:12px; color:#9AA6BC;">Requested Qty: {req_qty:,.0f} | Est. Cost: ETB {est_c:,.2f}</span>
+                                    <span style="font-size:12px; color:#9AA6BC;">Requested Qty: {fq(req_qty)} | Est. Cost: ETB {est_c:,.2f}</span>
                                 </div>
                                 """, unsafe_allow_html=True)
 
@@ -4334,7 +4373,7 @@ if authenticate():
 
                     st.dataframe(
                         df_runway_sorted.style.format({
-                            "On_Hand_Qty": "{:,.0f}", "Reorder_Level": "{:,.0f}",
+                            "On_Hand_Qty": fq, "Reorder_Level": fq,
                             "Daily_Usage": "{:,.2f}/day",
                             "Est_Days_Left": lambda v: "N/A" if v >= 999.0 else f"{v:,.1f} days"
                         }).map(color_negative_red, subset=["On_Hand_Qty"]),
@@ -4449,7 +4488,7 @@ if authenticate():
 
                         st.dataframe(
                             df_cap.style.format({
-                                "Qty_On_Hand": "{:,.0f}", "FIFO_Value_ETB": "ETB {:,.2f}",
+                                "Qty_On_Hand": fq, "FIFO_Value_ETB": "ETB {:,.2f}",
                                 "Days_Since_Last_Issue": lambda d: "Never Issued" if d >= 999 else f"{d} days"
                             }),
                             use_container_width=True,
@@ -4497,9 +4536,9 @@ if authenticate():
                     _edit_src, hide_index=True, use_container_width=True, key="planner_editor", disabled=_locked,
                     column_config={
                         "Order": st.column_config.CheckboxColumn("Order?"),
-                        "Suggested_Qty": st.column_config.NumberColumn("Qty to order", min_value=0.0, step=1.0, format="%.0f"),
-                        "On_Hand": st.column_config.NumberColumn(format="%.0f"),
-                        "Reorder_Level": st.column_config.NumberColumn(format="%.0f"),
+                        "Suggested_Qty": st.column_config.NumberColumn("Qty to order", min_value=0.0, step=0.01),
+                        "On_Hand": st.column_config.NumberColumn(),
+                        "Reorder_Level": st.column_config.NumberColumn(),
                         "Daily_Burn": st.column_config.NumberColumn("Daily use", format="%.2f"),
                         "Days_Left": st.column_config.NumberColumn("Days left", format="%.1f"),
                         "Last_Unit_Cost": st.column_config.NumberColumn("Last cost", format="%.2f"),
@@ -4517,7 +4556,7 @@ if authenticate():
                 )
                 if _pb.button(f"📤 Send {len(_sel)} item(s) to Purchase Requests", type="primary",
                               use_container_width=True, disabled=_sel.empty):
-                    _sig = "|".join(sorted(f"{r.Material_ID}:{r.Suggested_Qty:.0f}" for r in _sel.itertuples()))
+                    _sig = "|".join(sorted(f"{r.Material_ID}:{fq(r.Suggested_Qty)}" for r in _sel.itertuples()))
                     _prev = st.session_state.get("_planner_sent", (None, 0.0))
                     if _prev[0] == _sig and time.time() - _prev[1] < 120:
                         st.warning("This exact list was just sent. Wait 2 minutes if you really want to send it again.")
