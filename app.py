@@ -1946,14 +1946,31 @@ def tg_purchase(heading, items=(), footer=()):
             except ValueError:
                 return 0.0
 
-        items = list(items)
         lines = ["BED SOLUTION", heading]
-        for name, qty, total in items[:10]:
-            lines.append(f"• {name} × {_n(qty):g} = {_n(total):,.2f} ETB")
+        items = list(items)
+        groups = {}
+        for it in items:
+            sup = str(it[3]).strip() if len(it) > 3 else ""
+            groups.setdefault(sup, []).append(it)
+        split = len(groups) > 1
+        shown = 0
+        for sup, rows in groups.items():
+            if split:
+                lines += ["", f"🏭 {sup or 'No supplier'}"]
+            for name, qty, total in (r[:3] for r in rows):
+                if shown < 10:
+                    lines.append(f"• {name} × {_n(qty):g} = {_n(total):,.2f} ETB")
+                    shown += 1
+            if split:
+                lines.append(f"Subtotal: {sum(_n(r[2]) for r in rows):,.2f} ETB")
+        if split:
+            lines.append("")
         if len(items) > 10:
             lines.append(f"+ {len(items) - 10} more")
         if items:
             lines.append(f"Total: {sum(_n(i[2]) for i in items):,.2f} ETB")
+        if not split:
+            lines += [f"Supplier: {sup}" for sup in groups if sup]
         lines += [str(f) for f in footer if f]
         body = urllib.parse.urlencode({"chat_id": chat, "text": "\n".join(lines)[:4000]}).encode()
         url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -4097,9 +4114,8 @@ if authenticate():
                                 else:
                                     _rep_ws.append_rows(_rows, value_input_option="USER_ENTERED")
                                     tg_purchase("🛒 Purchase waiting for approval",
-                                                [(f"{x[6]} ({x[4]})", x[7], x[9]) for x in _rows],
-                                                ["Supplier: " + ", ".join(sorted({str(x[3]) for x in _rows})),
-                                                 f"By: {user_name}"])
+                                                [(f"{x[6]} ({x[4]})", x[7], x[9], x[3]) for x in _rows],
+                                                [f"By: {user_name}"])
                                     st.session_state.purch_flash = f"✅ Submitted {len(_rows)} item(s) for approval."
                                     get_purchaser_data.clear()
                                     load_data.clear(); read_sheet_records.clear()
@@ -4207,9 +4223,8 @@ if authenticate():
                                         rep_ws.update_cells(updates)
 
                                     tg_purchase(f"✅ Purchase approved\nBatch: {batch_id}",
-                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0)) for x in items],
-                                                ["Supplier: " + ", ".join(sorted({str(x.get("Supplier_Name", "")) for x in items})),
-                                                 f"Approved by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
+                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0), x.get("Supplier_Name", "")) for x in items],
+                                                [f"Approved by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
                                     st.session_state.appr_flash = f"✅ Approved {len(items)} item(s)."
                                     load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
@@ -4239,9 +4254,8 @@ if authenticate():
                                     if updates:
                                         rep_ws.update_cells(updates)
                                     tg_purchase(f"❌ Purchase rejected\nBatch: {batch_id}",
-                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0)) for x in items],
-                                                ["Supplier: " + ", ".join(sorted({str(x.get("Supplier_Name", "")) for x in items})),
-                                                 f"Rejected by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
+                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0), x.get("Supplier_Name", "")) for x in items],
+                                                [f"Rejected by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
                                     st.session_state.appr_flash = f"❌ Rejected {len(items)} item(s)."
                                     load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
