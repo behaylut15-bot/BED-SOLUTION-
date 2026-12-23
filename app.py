@@ -1893,6 +1893,45 @@ def authenticate():
     return False
 
 # --- STYLER FOR NEGATIVE NUMBERS ---
+# --- TELEGRAM PURCHASE ALERTS (background send, never blocks or breaks a save) ---
+def tg_purchase(heading, items=(), footer=()):
+    """items: (material, qty, total_etb). Uses only data already in memory: no Google calls."""
+    try:
+        token = str(st.secrets.get("TELEGRAM_BOT_TOKEN", "")).strip()
+        chat = str(st.secrets.get("PURCHASE_CHAT_ID", "")).strip()
+        if not (token and chat):
+            return
+        import urllib.parse
+
+        def _n(v):
+            try:
+                return float(str(v).replace(",", "") or 0)
+            except ValueError:
+                return 0.0
+
+        items = list(items)
+        lines = ["BED SOLUTION", heading]
+        for name, qty, total in items[:10]:
+            lines.append(f"• {name} × {_n(qty):g} = {_n(total):,.2f} ETB")
+        if len(items) > 10:
+            lines.append(f"+ {len(items) - 10} more")
+        if items:
+            lines.append(f"Total: {sum(_n(i[2]) for i in items):,.2f} ETB")
+        lines += [str(f) for f in footer if f]
+        body = urllib.parse.urlencode({"chat_id": chat, "text": "\n".join(lines)[:4000]}).encode()
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+
+        def _send():
+            try:
+                urllib.request.urlopen(url, body, timeout=8)
+            except Exception as e:
+                print(f"[telegram] not sent: {type(e).__name__}")
+
+        threading.Thread(target=_send, daemon=True).start()
+    except Exception as e:
+        print(f"[telegram] skipped: {type(e).__name__}")
+
+
 def color_negative_red(val):
     if pd.isna(val):
         return ""
@@ -1933,7 +1972,7 @@ if authenticate():
     NAV_GROUPS = [
         ("Command",        [("exec", "📊", "Executive Summary")]),
         ("Operations",     [("prod", "🏭", "Production"), ("issues", "📋", "Material Issues"), ("assets", "🛠️", "Assets & Machinery")]),
-        ("Supply Chain",   [("inv", "📦", "Inventory"), ("request", "📝", "Purchase Request"),
+        ("Supply Chain",   [("inv", "📦", "Inventory"), ("mat_ledger", "📒", "Material Ledger"), ("request", "📝", "Purchase Request"),
                             ("purch", "🛒", "Purchaser & Approver"), ("sup", "🧾", "Suppliers"),
                             ("planner", "🧠", "Procurement Planner")]),
         ("Finance",        [("sales", "💰", "Sales & Income Statement"), ("sup_audit", "💳", "Supplier Audit"), ("aging", "⏳", "Payables Aging")]),
@@ -3179,6 +3218,86 @@ if authenticate():
                 else:
                     st.info("No finished goods production records found.")
 
+    # --- TAB: MATERIAL LEDGER (OPENING, PURCHASE & ISSUE HISTORY PER MATERIAL) ---
+    if "mat_ledger" in tab_map and _active_module == "mat_ledger":
+        with st.container():
+            st.subheader("Per-Material Detailed History")
+            st.write("Select a material to see when it was bought, from which supplier, and who used it.")
+            if df_mat.empty:
+                st.info("No materials found.")
+            else:
+                names = dict(zip(df_mat["Material_ID"], df_mat["Material_Name"]))
+                opts = [m for m in dict.fromkeys(df_mat["Material_ID"].astype(str)) if m]
+                sel = st.selectbox("Select Material:", opts, key="mat_ledger_selector",
+                                   format_func=lambda m: f"{names.get(m, m)} ({m})")
+                m_name = names.get(sel, sel)
+                sups = dict(zip(df_sup["Supplier_ID"], df_sup["Supplier_Name"]))
+
+                def _rows_for(df):
+                    if df.empty or "Material_ID" not in df.columns:
+                        return []
+                    return df[df["Material_ID"] == sel].to_dict("records")
+
+                def _txt(v, default="-"):
+                    v = "" if pd.isna(v) else str(v).strip()
+                    return default if v.lower() in ("", "nan", "none") else v
+
+                def _event(r, kind, q_in, q_out, cost, party, ref, emp):
+                    return {"Date": r.get("Date"), "Type": kind, "In_Qty": q_in, "Out_Qty": q_out,
+                            "Unit_Cost": cost, "Total_ETB": q_in * cost, "Supplier / Batch": party,
+                            "Invoice / Payment": ref, "Employee": emp, "Notes": _txt(r.get("Notes"), "")}
+
+                events = []
+                for r in _rows_for(df_op_stock):
+                    if float(r["Qty"]) != 0:
+                        events.append(_event(r, "🟢 Opening Stock", float(r["Qty"]), 0.0,
+                                             float(r["Unit_Cost"]), "Initial Inventory", "-", "-"))
+                for r in _rows_for(df_pur):
+                    sid = _txt(r.get("Supplier_ID"), "")
+                    ref = _txt(r.get("Invoice_No"), "")
+                    events.append(_event(r, "🔵 Purchase (In)", float(r["Qty"]), 0.0, float(r["Unit_Cost"]),
+                                         f"Supplier: {sups.get(sid, sid) or 'Unknown'}",
+                                         f"Inv: {ref}" if ref else _txt(r.get("Payment_Type")), "-"))
+                for r in _rows_for(df_issues):
+                    batch = _txt(r.get("Batch_ID"), "")
+                    used = "Workshop General" if batch.lower() in ("", "workshop") else f"Batch: {batch.upper()}"
+                    events.append(_event(r, "🟠 Used (Out)", 0.0, float(r["Qty"]), 0.0, used, "-",
+                                         _txt(r.get("Employee"))))
+
+                if not events:
+                    st.info(f"No history found for {m_name}.")
+                else:
+                    led = pd.DataFrame(events)
+                    led["Date"] = pd.to_datetime(led["Date"], errors="coerce")
+                    led = led.sort_values("Date", kind="mergesort", na_position="first").reset_index(drop=True)
+                    led["Running_Balance"] = (led["In_Qty"] - led["Out_Qty"]).cumsum().round(4)
+                    led["Date (EC)"] = led["Date"].apply(lambda d: str(to_ethiopian(d)) if pd.notna(d) else "-")
+
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Total Stock In (Open + Purchases)", f"{led['In_Qty'].sum():,.2f}")
+                    c2.metric("Total Stock Out (Used)", f"{led['Out_Qty'].sum():,.2f}")
+                    c3.metric("Current Balance on Hand", f"{current_stock.get(sel, led['Running_Balance'].iloc[-1]):,.2f}")
+
+                    cols = ["Date (EC)", "Type", "Supplier / Batch", "Invoice / Payment", "Employee",
+                            "In_Qty", "Out_Qty", "Running_Balance", "Unit_Cost", "Total_ETB", "Notes"]
+                    st.dataframe(
+                        led[cols].style.format({"In_Qty": "{:,.4f}", "Out_Qty": "{:,.4f}",
+                                                "Running_Balance": "{:,.4f}", "Unit_Cost": "{:,.2f}",
+                                                "Total_ETB": "{:,.2f}"}).map(color_negative_red, subset=["Running_Balance"]),
+                        use_container_width=True, hide_index=True)
+
+                    pdf = _init_pdf(font_ready)
+                    pdf.add_page()
+                    _draw_report_header(pdf, pdf.font_name, f"Material Movement Report: {m_name}", f"Material ID: {sel}")
+                    _draw_table(pdf, pdf.font_name,
+                                ["Date (EC)", "Type", "Supplier / Batch", "Ref", "Employee", "In", "Out", "Balance"],
+                                [[r["Date (EC)"], r["Type"].split(" ", 1)[-1], r["Supplier / Batch"],
+                                  r["Invoice / Payment"], r["Employee"], f"{r['In_Qty']:,.2f}",
+                                  f"{r['Out_Qty']:,.2f}", f"{r['Running_Balance']:,.2f}"]
+                                 for r in led.to_dict("records")], font_size=6)
+                    st.download_button("📥 Download Material Ledger PDF", data=bytes(pdf.output()),
+                                       file_name=f"bed_solution_Material_Ledger_{sel}.pdf", mime="application/pdf")
+
     # --- TAB: ASSETS & MACHINERY ---
     if "assets" in tab_map and _active_module == "assets":
         with st.container():
@@ -3288,6 +3407,9 @@ if authenticate():
                             "Pending",
                             pr_a_notes.strip()
                         ], value_input_option="USER_ENTERED")
+                        tg_purchase(f"📝 New asset purchase request\nRequest: {rid_a}",
+                                    [(pr_a_name.strip(), pr_a_qty, float(pr_a_qty) * float(pr_a_cost))],
+                                    ["(estimated price)", f"By: {user_name}"])
                         st.success(f"✅ Sent purchase request {rid_a} for '{pr_a_name.strip()}' to Purchase Requests.")
                     except Exception as e:
                         st.error(f"Could not send purchase request: {e}")
@@ -3752,6 +3874,10 @@ if authenticate():
                                 float(_r["Qty"]), float(_r["Unit_Cost"]), "Pending", req_notes_txt
                             ])
                         _req_ws.append_rows(_rows, value_input_option="USER_ENTERED")
+                        tg_purchase(f"📝 New purchase request\nRequest: {_rid}",
+                                    [(x[5], x[6], x[6] * x[7]) for x in _rows],
+                                    ["(estimated prices)", f"By: {user_name}",
+                                     f"Notes: {req_notes_txt}" if req_notes_txt else ""])
                         st.success(f"✅ Request {_rid} sent to Purchaser ({len(_rows)} items).")
                         st.session_state.pr_cart = []
                         st.session_state.pop("pr_pdf", None)
@@ -3931,6 +4057,10 @@ if authenticate():
                                     st.error("Nothing to submit — please include at least one item with Qty > 0.")
                                 else:
                                     _rep_ws.append_rows(_rows, value_input_option="USER_ENTERED")
+                                    tg_purchase("🛒 Purchase waiting for approval",
+                                                [(x[6], x[7], x[9]) for x in _rows],
+                                                ["Supplier: " + ", ".join(sorted({str(x[3]) for x in _rows})),
+                                                 f"By: {user_name}"])
                                     st.session_state.purch_flash = f"✅ Submitted {len(_rows)} item(s) for approval."
                                     get_purchaser_data.clear()
                                     load_data.clear(); read_sheet_records.clear()
@@ -4037,6 +4167,10 @@ if authenticate():
                                     if updates:
                                         rep_ws.update_cells(updates)
 
+                                    tg_purchase(f"✅ Purchase approved\nBatch: {batch_id}",
+                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0)) for x in items],
+                                                ["Supplier: " + ", ".join(sorted({str(x.get("Supplier_Name", "")) for x in items})),
+                                                 f"Approved by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
                                     st.session_state.appr_flash = f"✅ Approved {len(items)} item(s)."
                                     load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
@@ -4065,6 +4199,10 @@ if authenticate():
                                             updates.append(gspread.Cell(r, c_notes, merged_n))
                                     if updates:
                                         rep_ws.update_cells(updates)
+                                    tg_purchase(f"❌ Purchase rejected\nBatch: {batch_id}",
+                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0)) for x in items],
+                                                ["Supplier: " + ", ".join(sorted({str(x.get("Supplier_Name", "")) for x in items})),
+                                                 f"Rejected by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
                                     st.session_state.appr_flash = f"❌ Rejected {len(items)} item(s)."
                                     load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
