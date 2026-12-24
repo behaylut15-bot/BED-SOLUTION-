@@ -30,31 +30,6 @@ def fq(x):
     return "0" if t == "-0" else t
 
 
-# The Sheet may DISPLAY 1.5 as "2" (0-decimal cell format), so numeric columns are read unformatted.
-EXACT_PARAMS = {"valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "FORMATTED_STRING"}
-NUMERIC_HINTS = ("qty", "quantity", "stock", "level", "cost", "price", "amount")
-
-
-def merge_exact(shown, exact):
-    """Keep the displayed text, but take the true stored number in numeric columns."""
-    if not shown:
-        return shown
-    cols = [i for i, h in enumerate(shown[0]) if any(k in str(h).lower() for k in NUMERIC_HINTS)]
-    out = [list(r) for r in shown]
-    for r, true_row in zip(out[1:], exact[1:]):
-        for i in cols:
-            if i < len(r) and i < len(true_row) and type(true_row[i]) in (int, float):
-                r[i] = str(true_row[i])
-    return out
-
-
-def exact_values(ws):
-    shown = ws.get_all_values()
-    exact = ws.get_all_values(value_render_option="UNFORMATTED_VALUE",
-                              date_time_render_option="FORMATTED_STRING")
-    return merge_exact(shown, exact)
-
-
 def find_logo_path():
     here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     for folder in (here, os.getcwd()):
@@ -790,7 +765,7 @@ def _ensure_sheet(ws_name, headers):
         return ws
     if ws_name not in reg["ready"]:          # header check once per server process, not on every click
         first_row = [str(h).strip() for h in gs_retry(ws.row_values, 1)]
-        if not first_row or first_row[0] != headers[0]:
+        if not first_row or (first_row[0] != headers[0] and not set(headers) <= set(first_row)):
             gs_retry(ws.insert_row, headers, index=1)
         reg["ready"].add(ws_name)
     return ws
@@ -798,7 +773,7 @@ def _ensure_sheet(ws_name, headers):
 @st.cache_data(ttl=45, show_spinner=False)
 def read_sheet_records(ws_name):
     """Cached read of one worksheet as a list of dicts. Raises on API failure so callers can show it."""
-    all_vals = gs_retry(exact_values, _worksheet(ws_name))
+    all_vals = gs_retry(_worksheet(ws_name).get_all_values)
     if not all_vals or len(all_vals) < 2:
         return []
     headers = [str(h).strip() for h in all_vals[0]]
@@ -812,9 +787,47 @@ def read_sheet_records(ws_name):
         data.append(dict(zip(headers, row)))
     return data
 
+def append_purchases(ws, records):
+    """Write each value under its own column name, whatever the column order."""
+    vals = gs_retry(ws.get_all_values)
+    hdr = [str(h).strip() for h in vals[0]] if vals else []
+    second = [str(h).strip() for h in vals[1]] if len(vals) > 1 else []
+    if "Purchase_ID" in second and "Purchase_ID" not in hdr:
+        raise ValueError("Purchases sheet has an extra header in row 1. Delete row 1, then approve again.")
+    missing = [k for k in records[0] if k not in hdr]
+    if missing:
+        raise ValueError(f"Purchases sheet is missing columns: {', '.join(missing)}")
+
+    def _cell(row, name):
+        i = hdr.index(name)
+        return str(row[i]).strip() if i < len(row) else ""
+
+    used = [n for n, r in enumerate(vals, start=1) if _cell(r, "Material_ID")]
+    start = max(used, default=1) + 1
+    last_no = 0
+    if "Purchase_ID" in hdr:
+        for r in vals[1:start - 1]:
+            digits = "".join(c for c in _cell(r, "Purchase_ID") if c.isdigit())
+            last_no = max(last_no, int(digits or 0))
+
+    cells = []
+    for row_no, rec in enumerate(records, start=start):
+        rec = dict(rec)
+        if "Purchase_ID" in hdr:
+            current = _cell(vals[row_no - 1], "Purchase_ID") if row_no <= len(vals) else ""
+            last_no = int("".join(c for c in current if c.isdigit()) or last_no + 1)
+            rec["Purchase_ID"] = current or f"Pur-{last_no}"
+        cells += [gspread.Cell(row_no, hdr.index(k) + 1, v) for k, v in rec.items()]
+
+    end = start + len(records) - 1
+    if end > ws.row_count:
+        gs_retry(ws.add_rows, end - ws.row_count)
+    gs_retry(ws.update_cells, cells, value_input_option="USER_ENTERED")
+
+
 def _get_all_records_robust(ws):
     try:
-        all_vals = exact_values(ws)
+        all_vals = ws.get_all_values()
         if not all_vals or len(all_vals) < 2:
             return []
         headers = [str(h).strip() for h in all_vals[0]]
@@ -1946,31 +1959,14 @@ def tg_purchase(heading, items=(), footer=()):
             except ValueError:
                 return 0.0
 
-        lines = ["BED SOLUTION", heading]
         items = list(items)
-        groups = {}
-        for it in items:
-            sup = str(it[3]).strip() if len(it) > 3 else ""
-            groups.setdefault(sup, []).append(it)
-        split = len(groups) > 1
-        shown = 0
-        for sup, rows in groups.items():
-            if split:
-                lines += ["", f"🏭 {sup or 'No supplier'}"]
-            for name, qty, total in (r[:3] for r in rows):
-                if shown < 10:
-                    lines.append(f"• {name} × {_n(qty):g} = {_n(total):,.2f} ETB")
-                    shown += 1
-            if split:
-                lines.append(f"Subtotal: {sum(_n(r[2]) for r in rows):,.2f} ETB")
-        if split:
-            lines.append("")
+        lines = ["BED SOLUTION", heading]
+        for name, qty, total in items[:10]:
+            lines.append(f"• {name} × {_n(qty):g} = {_n(total):,.2f} ETB")
         if len(items) > 10:
             lines.append(f"+ {len(items) - 10} more")
         if items:
             lines.append(f"Total: {sum(_n(i[2]) for i in items):,.2f} ETB")
-        if not split:
-            lines += [f"Supplier: {sup}" for sup in groups if sup]
         lines += [str(f) for f in footer if f]
         body = urllib.parse.urlencode({"chat_id": chat, "text": "\n".join(lines)[:4000]}).encode()
         url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -2184,12 +2180,10 @@ if authenticate():
             ranges = [f"'{tab}'!A:Z" for tab in tabs]
             batch_res = gs_retry(sheet.values_batch_get, ranges)
             value_ranges = batch_res.get("valueRanges", [])
-            exact_res = gs_retry(sheet.values_batch_get, ranges, params=EXACT_PARAMS)
-            exact_ranges = exact_res.get("valueRanges", [])
 
             result = {}
-            for tab, vr, exact_vr in zip(tabs, value_ranges, exact_ranges):
-                raw = merge_exact(vr.get("values", []), exact_vr.get("values", []))
+            for tab, vr in zip(tabs, value_ranges):
+                raw = vr.get("values", [])
                 if len(raw) > 1:
                     raw_headers = [str(h).strip() for h in raw[0]]
                     valid_cols = [(idx, h) for idx, h in enumerate(raw_headers) if h != ""]
@@ -3203,7 +3197,7 @@ if authenticate():
 
                         model_df_for_pdf = pd.DataFrame({
                             "Model": model_summary["Model_Name"],
-                            "Qty": model_summary["Qty_Sold"].apply(fq),
+                            "Qty": model_summary["Qty_Sold"].apply(lambda x: f"{x:,.0f}"),
                             "Revenue (ETB)": model_summary["Revenue"].apply(lambda x: f"{x:,.2f}"),
                             "COGS (ETB)": model_summary["COGS"].apply(lambda x: f"{x:,.2f}"),
                             "Profit (ETB)": model_summary["Profit"].apply(lambda x: f"{x:,.2f}"),
@@ -3213,7 +3207,7 @@ if authenticate():
                             "Date (EC)": df_m_calc["Date (EC)"],
                             "Client": df_m_calc["Client_Name"],
                             "Model": df_m_calc["Model_Name"],
-                            "Qty": df_m_calc["Qty_Sold"].apply(fq),
+                            "Qty": df_m_calc["Qty_Sold"].apply(lambda x: f"{x:,.0f}"),
                             "Revenue": df_m_calc["Total_Sale_Price"].apply(lambda x: f"{x:,.2f}"),
                             "COGS": df_m_calc["COGS"].apply(lambda x: f"{x:,.2f}"),
                             "Profit": df_m_calc["Gross_Profit"].apply(lambda x: f"{x:,.2f}")
@@ -4114,8 +4108,9 @@ if authenticate():
                                 else:
                                     _rep_ws.append_rows(_rows, value_input_option="USER_ENTERED")
                                     tg_purchase("🛒 Purchase waiting for approval",
-                                                [(f"{x[6]} ({x[4]})", x[7], x[9], x[3]) for x in _rows],
-                                                [f"By: {user_name}"])
+                                                [(f"{x[6]} ({x[4]})", x[7], x[9]) for x in _rows],
+                                                ["Supplier: " + ", ".join(sorted({str(x[3]) for x in _rows})),
+                                                 f"By: {user_name}"])
                                     st.session_state.purch_flash = f"✅ Submitted {len(_rows)} item(s) for approval."
                                     get_purchaser_data.clear()
                                     load_data.clear(); read_sheet_records.clear()
@@ -4199,7 +4194,8 @@ if authenticate():
                                             float(str(it.get("Unit_Cost", 0)).replace(",", "") or 0),
                                             normalize_payment_type(it.get("Payment_Type", "Cash"))
                                         ])
-                                    pur_ws.append_rows(pur_rows, value_input_option="USER_ENTERED")
+                                    pur_cols = ["Date", "Supplier_ID", "Material_ID", "Qty", "Unit_Cost", "Payment_Type"]
+                                    append_purchases(pur_ws, [dict(zip(pur_cols, r)) for r in pur_rows])
 
                                     hdr = [str(h).strip() for h in rep_ws.row_values(1)]
                                     c_status = hdr.index("Status") + 1
@@ -4223,8 +4219,9 @@ if authenticate():
                                         rep_ws.update_cells(updates)
 
                                     tg_purchase(f"✅ Purchase approved\nBatch: {batch_id}",
-                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0), x.get("Supplier_Name", "")) for x in items],
-                                                [f"Approved by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
+                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0)) for x in items],
+                                                ["Supplier: " + ", ".join(sorted({str(x.get("Supplier_Name", "")) for x in items})),
+                                                 f"Approved by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
                                     st.session_state.appr_flash = f"✅ Approved {len(items)} item(s)."
                                     load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
@@ -4254,8 +4251,9 @@ if authenticate():
                                     if updates:
                                         rep_ws.update_cells(updates)
                                     tg_purchase(f"❌ Purchase rejected\nBatch: {batch_id}",
-                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0), x.get("Supplier_Name", "")) for x in items],
-                                                [f"Rejected by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
+                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0)) for x in items],
+                                                ["Supplier: " + ", ".join(sorted({str(x.get("Supplier_Name", "")) for x in items})),
+                                                 f"Rejected by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
                                     st.session_state.appr_flash = f"❌ Rejected {len(items)} item(s)."
                                     load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
