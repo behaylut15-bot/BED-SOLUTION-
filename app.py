@@ -1,3 +1,4 @@
+import re
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -1961,8 +1962,13 @@ def tg_purchase(heading, items=(), footer=()):
 
         items = list(items)
         lines = ["BED SOLUTION", heading]
-        for name, qty, total in items[:10]:
-            lines.append(f"• {name} × {_n(qty):g} = {_n(total):,.2f} ETB")
+        for item in items[:10]:
+            name, qty, total = item[:3]
+            unit = _n(total) / _n(qty) if _n(qty) else 0.0
+            lines.append(f"• {name}")
+            lines.append(f"   {_n(qty):g} × {unit:,.2f} per unit = {_n(total):,.2f} ETB")
+            if len(item) > 3:
+                lines.append(f"   Supplier: {str(item[3]).strip() or 'Not specified'}")
         if len(items) > 10:
             lines.append(f"+ {len(items) - 10} more")
         if items:
@@ -2028,12 +2034,13 @@ def send_weekly_report():
     lines = ["BED SOLUTION", f"📊 Weekly purchase report, week ending {week}",
              f"Items: {len(rows)}", f"Total: {total:,.2f} ETB",
              f"Credit: {credit:,.2f} ETB", f"Cash / other: {total - credit:,.2f} ETB"]
+    rows = [(m, re.sub(r"\s*\(SUP[^)]*\)\s*$", "", sup), pay, q, t) for m, sup, pay, q, t in rows]
     by_sup = {}
     for x in rows:
         by_sup[x[1]] = by_sup.get(x[1], 0.0) + x[4]
     if by_sup:
         lines += ["", "By supplier:"] + [f"• {k}: {v:,.2f}" for k, v in sorted(by_sup.items(), key=lambda i: -i[1])]
-        lines += ["", "Items:"] + [f"• {m} × {fq(q)} = {t:,.2f} ({pay})" for m, _, pay, q, t in rows]
+        lines += ["", "Items:"] + [f"• {m}\n   {fq(q)} × {(t / q if q else 0):,.2f} per unit = {t:,.2f} ({pay})\n   Supplier: {sup}" for m, sup, pay, q, t in rows]
     text = "\n".join(lines)
     if len(text) > 4000:
         text = text[:3950].rsplit("\n", 1)[0] + "\n… more items in the Purchases sheet"
@@ -4004,7 +4011,7 @@ if authenticate():
                             ])
                         _req_ws.append_rows(_rows, value_input_option="USER_ENTERED")
                         tg_purchase(f"📝 Purchase request waiting for approval\nRequest: {_rid}",
-                                    [(x[5], x[6], x[6] * x[7]) for x in _rows],
+                                    [(x[5], x[6], x[6] * x[7], x[3]) for x in _rows],
                                     ["(estimated prices)", f"By: {user_name}",
                                      f"Notes: {req_notes_txt}" if req_notes_txt else ""])
                         st.success(f"✅ Request {_rid} sent to Approver ({len(_rows)} items).")
@@ -4210,9 +4217,8 @@ if authenticate():
                                     except Exception as e:
                                         print(f"[request status] not updated: {type(e).__name__}")
                                     tg_purchase("🛒 Purchase completed",
-                                                [(f"{x[6]} ({x[4]})", x[7], x[9]) for x in _rows],
-                                                ["Supplier: " + ", ".join(sorted({str(x[3]) for x in _rows})),
-                                                 f"By: {user_name}"])
+                                                [(f"{x[6]} ({x[4]})", x[7], x[9], x[3]) for x in _rows],
+                                                [f"By: {user_name}"])
                                     st.session_state.purch_flash = f"✅ Recorded {len(_rows)} item(s) in Purchases."
                                     get_purchaser_data.clear()
                                     load_data.clear(); read_sheet_records.clear()
@@ -4288,7 +4294,7 @@ if authenticate():
                                         q = pd.to_numeric(str(x.get("Requested_Qty", 0)).replace(",", ""), errors="coerce")
                                         c = pd.to_numeric(str(x.get("Est_Unit_Cost", 0)).replace(",", ""), errors="coerce")
                                         q, c = (0 if pd.isna(q) else q), (0 if pd.isna(c) else c)
-                                        lines.append((x.get("Material_Name", ""), q, q * c))
+                                        lines.append((x.get("Material_Name", ""), q, q * c, x.get("Supplier_Preference", "")))
                                     tg_purchase((f"✅ Request approved, sent to purchaser" if ok else "❌ Request rejected") + f"\nRequest: {rid}",
                                                 lines, ["(estimated prices)", f"By: {user_name}"])
                                     st.session_state.req_flash = f"{rid}: {new_status}"
@@ -4364,9 +4370,8 @@ if authenticate():
                                         rep_ws.update_cells(updates)
 
                                     tg_purchase(f"✅ Purchase approved\nBatch: {batch_id}",
-                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0)) for x in items],
-                                                ["Supplier: " + ", ".join(sorted({str(x.get("Supplier_Name", "")) for x in items})),
-                                                 f"Approved by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
+                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0), x.get("Supplier_Name", "")) for x in items],
+                                                [f"Approved by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
                                     st.session_state.appr_flash = f"✅ Approved {len(items)} item(s)."
                                     load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
@@ -4396,9 +4401,8 @@ if authenticate():
                                     if updates:
                                         rep_ws.update_cells(updates)
                                     tg_purchase(f"❌ Purchase rejected\nBatch: {batch_id}",
-                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0)) for x in items],
-                                                ["Supplier: " + ", ".join(sorted({str(x.get("Supplier_Name", "")) for x in items})),
-                                                 f"Rejected by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
+                                                [(x.get("Material_Name", ""), x.get("Qty", 0), x.get("Total", 0), x.get("Supplier_Name", "")) for x in items],
+                                                [f"Rejected by: {approver}", f"Notes: {appr_notes.strip()}" if appr_notes.strip() else ""])
                                     st.session_state.appr_flash = f"❌ Rejected {len(items)} item(s)."
                                     load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
