@@ -1982,6 +1982,83 @@ def tg_purchase(heading, items=(), footer=()):
         print(f"[telegram] skipped: {type(e).__name__}")
 
 
+def sheet_label(name, ident):
+    """'largo (BED0163)' as typed in the sheet; the app reads the ID back from the brackets."""
+    name, ident = str(name or "").strip(), str(ident or "").strip()
+    if name.endswith(f"({ident})"):
+        return name
+    if ident and name and name != ident:
+        return f"{name} ({ident})"
+    return ident or name
+
+
+# --- WEEKLY PURCHASE REPORT (Saturday 20:00 Addis Ababa time) ---
+def send_weekly_report():
+    token = str(st.secrets.get("TELEGRAM_BOT_TOKEN", "")).strip()
+    chat = str(st.secrets.get("PURCHASE_CHAT_ID", "")).strip()
+    if not (token and chat):
+        return
+    now = datetime.datetime.utcnow() + datetime.timedelta(hours=3)
+    sat = (now - datetime.timedelta(days=(now.weekday() - 5) % 7)).replace(hour=20, minute=0, second=0, microsecond=0)
+    if sat > now:
+        sat -= datetime.timedelta(days=7)
+    if now - sat > datetime.timedelta(days=3):
+        return
+    week = sat.strftime("%Y-%m-%d")
+    log = _ensure_sheet("Report_Log", ["Week_Ending", "Sent_At"])
+    if week in [str(v).strip() for v in gs_retry(log.col_values, 1)]:
+        return
+
+    def _n(v):
+        try:
+            return float(str(v).replace(",", "") or 0)
+        except ValueError:
+            return 0.0
+
+    rows = []
+    for r in _get_all_records_robust(_worksheet("Purchases")):
+        d = pd.to_datetime(str(r.get("Date", "")).strip(), errors="coerce")
+        if pd.notna(d) and 0 <= (sat.date() - d.date()).days < 7 and str(r.get("Material_ID", "")).strip():
+            rows.append((str(r.get("Material_ID", "")), str(r.get("Supplier_ID", "")) or "Unknown",
+                         str(r.get("Payment_Type", "")).strip().title(), _n(r.get("Qty")),
+                         _n(r.get("Qty")) * _n(r.get("Unit_Cost"))))
+
+    total = sum(x[4] for x in rows)
+    credit = sum(x[4] for x in rows if x[2] == "Credit")
+    lines = ["BED SOLUTION", f"📊 Weekly purchase report, week ending {week}",
+             f"Items: {len(rows)}", f"Total: {total:,.2f} ETB",
+             f"Credit: {credit:,.2f} ETB", f"Cash / other: {total - credit:,.2f} ETB"]
+    by_sup = {}
+    for x in rows:
+        by_sup[x[1]] = by_sup.get(x[1], 0.0) + x[4]
+    if by_sup:
+        lines += ["", "By supplier:"] + [f"• {k}: {v:,.2f}" for k, v in sorted(by_sup.items(), key=lambda i: -i[1])]
+        lines += ["", "Items:"] + [f"• {m} × {fq(q)} = {t:,.2f} ({pay})" for m, _, pay, q, t in rows]
+    text = "\n".join(lines)
+    if len(text) > 4000:
+        text = text[:3950].rsplit("\n", 1)[0] + "\n… more items in the Purchases sheet"
+    import urllib.parse
+    body = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+    urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", body, timeout=10)
+    gs_retry(log.append_row, [week, now.strftime("%Y-%m-%d %H:%M")])
+
+
+@st.cache_resource(show_spinner=False)
+def start_weekly_report():
+    """One checker per server process; it only runs while the app is awake."""
+    def _loop():
+        import time
+        while True:
+            try:
+                send_weekly_report()
+            except Exception as e:
+                print(f"[weekly report] not sent: {type(e).__name__}")
+            time.sleep(900)
+
+    threading.Thread(target=_loop, daemon=True).start()
+    return True
+
+
 def color_negative_red(val):
     if pd.isna(val):
         return ""
@@ -2015,6 +2092,8 @@ if authenticate():
             return pd.to_datetime(datetime.date(g["year"], g["month"], g["day"]))
         except Exception:
             return pd.NaT
+
+    start_weekly_report()
 
     # =====================================================================
     # ERP MODULE REGISTRY (sidebar navigation) + ROLE-BASED ACCESS
@@ -3910,7 +3989,7 @@ if authenticate():
                 with st.form("send_req_form_bed"):
                     req_sup_pref = st.text_input("Preferred supplier (optional):", "")
                     req_notes_txt = st.session_state.get("pr_notes_pdf", "")
-                    send_it = st.form_submit_button("📤 Submit Request to Purchaser", type="primary")
+                    send_it = st.form_submit_button("📤 Submit Request to Approver", type="primary")
 
                 if send_it:
                     try:
@@ -3924,11 +4003,11 @@ if authenticate():
                                 float(_r["Qty"]), float(_r["Unit_Cost"]), "Pending", req_notes_txt
                             ])
                         _req_ws.append_rows(_rows, value_input_option="USER_ENTERED")
-                        tg_purchase(f"📝 New purchase request\nRequest: {_rid}",
+                        tg_purchase(f"📝 Purchase request waiting for approval\nRequest: {_rid}",
                                     [(x[5], x[6], x[6] * x[7]) for x in _rows],
                                     ["(estimated prices)", f"By: {user_name}",
                                      f"Notes: {req_notes_txt}" if req_notes_txt else ""])
-                        st.success(f"✅ Request {_rid} sent to Purchaser ({len(_rows)} items).")
+                        st.success(f"✅ Request {_rid} sent to Approver ({len(_rows)} items).")
                         st.session_state.pr_cart = []
                         st.session_state.pop("pr_pdf", None)
                         load_data.clear(); read_sheet_records.clear()
@@ -4005,12 +4084,12 @@ if authenticate():
 
                 pend_reqs = [
                     r for r in all_req
-                    if str(r.get("Status", "")).strip().lower() == "pending"
+                    if str(r.get("Status", "")).strip().lower() == "approved"
                     and (r.get("Request_ID", ""), extract_id(r.get("Material_ID", ""))) not in _submitted_pairs
                 ]
 
                 if not pend_reqs:
-                    st.info("📭 No pending requests from the Maker right now.")
+                    st.info("📭 No approved requests to buy right now.")
                 else:
                     _grp = defaultdict(list)
                     for r in pend_reqs:
@@ -4066,7 +4145,7 @@ if authenticate():
                                     "pay": _pay_method, "sup": _sup, "custom_sup": _custom_sup, "orig": it
                                 }
 
-                            submit_now = st.form_submit_button("🚀 Submit Purchase Report", type="primary", use_container_width=True)
+                            submit_now = st.form_submit_button("🚀 Record Purchase", type="primary", use_container_width=True)
 
                         if submit_now:
                             try:
@@ -4106,12 +4185,35 @@ if authenticate():
                                 if not _rows:
                                     st.error("Nothing to submit — please include at least one item with Qty > 0.")
                                 else:
+                                    done = {(str(r.get("Notes", "")).split(" | ")[0], extract_id(r.get("Material_ID", "")))
+                                            for r in _get_all_records_robust(_rep_ws)
+                                            if str(r.get("Status", "")).strip().lower() != "rejected"}
+                                    _rows = [x for x in _rows if (f"From {sel_req}", x[5]) not in done]
+                                    if not _rows:
+                                        raise ValueError("These items were already recorded. Please refresh.")
+                                    for x in _rows:
+                                        x[10], x[12] = "Approved", x[1]
+                                    pur_ws = _ensure_sheet("Purchases", ["Date", "Supplier_ID", "Material_ID", "Qty", "Unit_Cost", "Payment_Type"])
+                                    append_purchases(pur_ws, [{
+                                        "Date": x[1][:10], "Supplier_ID": sheet_label(x[3], x[2]),
+                                        "Material_ID": sheet_label(x[6], x[5]), "Qty": x[7], "Unit_Cost": x[8],
+                                        "Payment_Type": normalize_payment_type(x[4])} for x in _rows])
                                     _rep_ws.append_rows(_rows, value_input_option="USER_ENTERED")
-                                    tg_purchase("🛒 Purchase waiting for approval",
+                                    try:
+                                        req_ws = _worksheet(REQ_SHEET)
+                                        col = [str(h).strip() for h in req_ws.row_values(1)].index("Status") + 1
+                                        bought = {x[5] for x in _rows}
+                                        found = _find_all_matching_rows(req_ws, lambda rec: rec.get("Request_ID") == sel_req
+                                                                        and extract_id(rec.get("Material_ID", "")) in bought)
+                                        if found:
+                                            req_ws.update_cells([gspread.Cell(r, col, "Purchased") for r in found])
+                                    except Exception as e:
+                                        print(f"[request status] not updated: {type(e).__name__}")
+                                    tg_purchase("🛒 Purchase completed",
                                                 [(f"{x[6]} ({x[4]})", x[7], x[9]) for x in _rows],
                                                 ["Supplier: " + ", ".join(sorted({str(x[3]) for x in _rows})),
                                                  f"By: {user_name}"])
-                                    st.session_state.purch_flash = f"✅ Submitted {len(_rows)} item(s) for approval."
+                                    st.session_state.purch_flash = f"✅ Recorded {len(_rows)} item(s) in Purchases."
                                     get_purchaser_data.clear()
                                     load_data.clear(); read_sheet_records.clear()
                                     st.rerun()
@@ -4153,6 +4255,49 @@ if authenticate():
 
                 approver = st.text_input("Approver name:", value=user_name, key="appr_name_bed")
 
+                st.markdown("#### 📝 Requests waiting for approval")
+                if "req_flash" in st.session_state:
+                    st.success(st.session_state.pop("req_flash"))
+                waiting = defaultdict(list)
+                try:
+                    req_ws = _ensure_sheet(REQ_SHEET, _REQ_HDRS)
+                    for r in _get_all_records_robust(req_ws):
+                        if str(r.get("Status", "")).strip().lower() == "pending":
+                            waiting[str(r.get("Request_ID", ""))].append(r)
+                except Exception as e:
+                    st.error(f"Could not load requests: {e}")
+                if not waiting:
+                    st.info("No requests waiting.")
+                for rid, req_items in waiting.items():
+                    with st.expander(f"📄 {rid} — {len(req_items)} item(s) — {req_items[0].get('Submitted_By', '')}", expanded=True):
+                        cols = [c for c in ["Material_Name", "Requested_Qty", "Est_Unit_Cost", "Supplier_Preference", "Notes"] if c in req_items[0]]
+                        st.dataframe(pd.DataFrame(req_items)[cols], use_container_width=True, hide_index=True)
+                        b1, b2 = st.columns(2)
+                        ok = b1.button("✅ Approve", key=f"req_ok_{rid}", type="primary", use_container_width=True)
+                        no = b2.button("❌ Reject", key=f"req_no_{rid}", use_container_width=True)
+                        if ok or no:
+                            try:
+                                new_status = "Approved" if ok else "Rejected"
+                                col = [str(h).strip() for h in req_ws.row_values(1)].index("Status") + 1
+                                found = _find_all_matching_rows(req_ws, lambda rec: rec.get("Request_ID") == rid
+                                                                and str(rec.get("Status", "")).strip().lower() == "pending")
+                                if found:
+                                    req_ws.update_cells([gspread.Cell(r, col, new_status) for r in found])
+                                    lines = []
+                                    for x in req_items:
+                                        q = pd.to_numeric(str(x.get("Requested_Qty", 0)).replace(",", ""), errors="coerce")
+                                        c = pd.to_numeric(str(x.get("Est_Unit_Cost", 0)).replace(",", ""), errors="coerce")
+                                        q, c = (0 if pd.isna(q) else q), (0 if pd.isna(c) else c)
+                                        lines.append((x.get("Material_Name", ""), q, q * c))
+                                    tg_purchase((f"✅ Request approved, sent to purchaser" if ok else "❌ Request rejected") + f"\nRequest: {rid}",
+                                                lines, ["(estimated prices)", f"By: {user_name}"])
+                                    st.session_state.req_flash = f"{rid}: {new_status}"
+                                st.cache_data.clear()
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Failed: {e}")
+                st.divider()
+
                 try:
                     rep_ws = _ensure_sheet(REP_SHEET, REP_HEADERS)
                     recs = _get_all_records_robust(rep_ws)
@@ -4166,7 +4311,7 @@ if authenticate():
                 pend = [r for r in recs if str(r.get("Status", "")).strip().lower() == "pending"]
 
                 if not pend:
-                    st.info("No pending reports. When the Purchaser submits, they'll appear here.")
+                    st.info("No older purchase reports waiting.")
                 else:
                     groups = defaultdict(list)
                     for r in pend:
@@ -4188,8 +4333,8 @@ if authenticate():
                                     for it in items:
                                         pur_rows.append([
                                             datetime.datetime.now().strftime("%Y-%m-%d"),
-                                            extract_id(it.get("Supplier_ID", "")),
-                                            extract_id(it.get("Material_ID", "")),
+                                            sheet_label(it.get("Supplier_Name", ""), extract_id(it.get("Supplier_ID", ""))),
+                                            sheet_label(it.get("Material_Name", ""), extract_id(it.get("Material_ID", ""))),
                                             float(str(it.get("Qty", 0)).replace(",", "") or 0),
                                             float(str(it.get("Unit_Cost", 0)).replace(",", "") or 0),
                                             normalize_payment_type(it.get("Payment_Type", "Cash"))
